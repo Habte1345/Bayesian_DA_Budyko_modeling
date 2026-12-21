@@ -27,31 +27,31 @@ Q = Q_s + Q_b
 $$
 
 $$
-Q_s = c_{qq}\max(S + P - S_{max},\,0)
+Q_s = c_{qq}\max(S + P - S_{max}, 0)
 $$
 
 $$
-Per = k_{perc}\,(S - ET)
+Per = k_{perc} (S - ET)
 $$
 
 $$
-Q_b = k_b\,(G + Per)
+Q_b = k_b (G + Per)
 $$
 
 **Base ET**
 
 $$
-ET_{ke} = k_e \cdot PET \cdot \min\!\left(1, \frac{S}{S_{max}}\right)
+ET_{ke} = k_e \cdot PET \cdot \min\left(1, \frac{S}{S_{max}}\right)
 $$
 
 **Horton Index ET** (Abeshu & Li, 2021), solved each month by Brent's method
 
 $$
-ET_B = HI\,(ET_B + Q_b)
+ET_B = HI (ET_B + Q_b)
 $$
 
 $$
-HI = \frac{2\,EAI}{(1+EAI) + \sqrt{(1+EAI)^2 - 4\lambda(2-\lambda)\,EAI}}
+HI = \frac{2 EAI}{(1+EAI) + \sqrt{(1+EAI)^2 - 4\lambda(2-\lambda) EAI}}
 $$
 
 $$
@@ -63,15 +63,15 @@ with λ taken by season (DJF, MAM, JJA, SON).
 **Water-conserving EnKF**, for member $i$ and month $t$
 
 $$
-K = \frac{\operatorname{cov}(S,\,ET_{ke})}{\operatorname{var}(ET_{ke}) + R}
+K = \frac{\mathrm{cov}(S, ET_{ke})}{\mathrm{var}(ET_{ke}) + R}
 $$
 
 $$
-R = (\rho\,ET_B)^2
+R = (\rho ET_B)^2
 $$
 
 $$
-\delta^i = K\,(ET_B^i - ET_{ke}^i)
+\delta^i = K (ET_B^i - ET_{ke}^i)
 $$
 
 $$
