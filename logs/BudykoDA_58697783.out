@@ -1,0 +1,276 @@
+Basin-level PHM calibration | ET BASE_HBV | workers 128
+Inputs: 671 basins x 180 months
+  25/671 basins (83 s)
+  50/671 basins (87 s)
+  75/671 basins (95 s)
+  100/671 basins (99 s)
+  125/671 basins (102 s)
+  150/671 basins (107 s)
+  175/671 basins (112 s)
+  200/671 basins (120 s)
+  225/671 basins (126 s)
+  250/671 basins (132 s)
+  275/671 basins (135 s)
+  300/671 basins (141 s)
+  325/671 basins (146 s)
+  350/671 basins (154 s)
+  375/671 basins (161 s)
+  400/671 basins (165 s)
+  425/671 basins (170 s)
+  450/671 basins (175 s)
+  475/671 basins (182 s)
+  500/671 basins (188 s)
+  525/671 basins (194 s)
+  550/671 basins (201 s)
+  575/671 basins (204 s)
+  600/671 basins (212 s)
+  625/671 basins (216 s)
+  650/671 basins (225 s)
+  671/671 basins (246 s)
+
+Calibrated 671/671 basins
+       KGE_cal  KGE_val
+count  671.000  657.000
+mean     0.846    0.676
+std      0.110    0.361
+min     -0.025   -3.810
+25%      0.822    0.618
+50%      0.871    0.789
+75%      0.909    0.851
+max      0.984    0.956
+KGE >= 0.5: cal 0.981 | val 0.820
+
+Saved /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_cal_params/final_calibrated_params_BASE_HBV.json
+Saved /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_cal_params/final_calibrated_params_with_KGE_BASE_HBV.csv
+Global PHM calibration | ET BASE_HBV | workers 128
+Inputs: 671 basins x 180 months
+Split: existing /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_global_params/basin_split.json
+Training basins 470 | test basins 201
+SCE-UA: 1210 evaluations in 55 s
+Global parameters: Smax=204.0129, Kperc=0.0931, Kb=0.1723, Cqq=0.3411, LP=0.1127
+
+[train] n = 470
+       KGE_cal  KGE_val
+count  470.000  459.000
+mean     0.382    0.360
+std      0.981    1.285
+min    -12.987  -18.716
+25%      0.446    0.437
+50%      0.599    0.612
+75%      0.682    0.704
+max      0.935    0.930
+KGE >= 0.5: cal 0.704 | val 0.696
+
+[test] n = 201
+       KGE_cal  KGE_val
+count  201.000  198.000
+mean     0.380    0.355
+std      0.724    0.806
+min     -7.436   -8.498
+25%      0.290    0.251
+50%      0.558    0.571
+75%      0.689    0.681
+max      0.903    0.901
+KGE >= 0.5: cal 0.587 | val 0.567
+
+Saved results to /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_global_params
+Basin-level PHM calibration | ET BASE_HBV_KE | workers 128
+Inputs: 671 basins x 180 months
+  25/671 basins (90 s)
+  50/671 basins (92 s)
+  75/671 basins (94 s)
+  100/671 basins (99 s)
+  125/671 basins (107 s)
+  150/671 basins (123 s)
+  175/671 basins (127 s)
+  200/671 basins (131 s)
+  225/671 basins (135 s)
+  250/671 basins (142 s)
+  275/671 basins (155 s)
+  300/671 basins (161 s)
+  325/671 basins (169 s)
+  350/671 basins (176 s)
+  375/671 basins (182 s)
+  400/671 basins (193 s)
+  425/671 basins (200 s)
+  450/671 basins (207 s)
+  475/671 basins (214 s)
+  500/671 basins (222 s)
+  525/671 basins (230 s)
+  550/671 basins (238 s)
+  575/671 basins (243 s)
+  600/671 basins (249 s)
+  625/671 basins (254 s)
+  650/671 basins (261 s)
+  671/671 basins (290 s)
+
+Calibrated 671/671 basins
+       KGE_cal  KGE_val
+count  671.000  657.000
+mean     0.867    0.672
+std      0.106    0.591
+min      0.172  -11.725
+25%      0.850    0.628
+50%      0.895    0.798
+75%      0.922    0.865
+max      0.983    0.963
+KGE >= 0.5: cal 0.981 | val 0.824
+
+Saved /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_cal_params/final_calibrated_params_BASE_HBV_KE.json
+Saved /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_cal_params/final_calibrated_params_with_KGE_BASE_HBV_KE.csv
+Global PHM calibration | ET BASE_HBV_KE | workers 128
+Inputs: 671 basins x 180 months
+Split: existing /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_global_params/basin_split.json
+Training basins 470 | test basins 201
+SCE-UA: 1235 evaluations in 62 s
+Global parameters: Smax=565.9078, Kperc=0.0317, Kb=0.6456, Cqq=0.4513, Ke=0.7941, LP=0.1075
+
+[train] n = 470
+       KGE_cal  KGE_val
+count  470.000  459.000
+mean     0.456    0.406
+std      0.478    0.960
+min     -3.648  -15.193
+25%      0.307    0.309
+50%      0.611    0.599
+75%      0.715    0.713
+max      0.906    0.939
+KGE >= 0.5: cal 0.651 | val 0.615
+
+[test] n = 201
+       KGE_cal  KGE_val
+count  201.000  198.000
+mean     0.427    0.399
+std      0.450    0.591
+min     -3.722   -5.676
+25%      0.163    0.178
+50%      0.592    0.550
+75%      0.717    0.720
+max      0.896    0.906
+KGE >= 0.5: cal 0.572 | val 0.552
+
+Saved results to /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_global_params
+Basin-level PHM calibration | ET BASE_GR2M | workers 128
+Inputs: 671 basins x 180 months
+  25/671 basins (79 s)
+  50/671 basins (80 s)
+  75/671 basins (84 s)
+  100/671 basins (93 s)
+  125/671 basins (95 s)
+  150/671 basins (101 s)
+  175/671 basins (108 s)
+  200/671 basins (110 s)
+  225/671 basins (115 s)
+  250/671 basins (121 s)
+  275/671 basins (125 s)
+  300/671 basins (129 s)
+  325/671 basins (139 s)
+  350/671 basins (142 s)
+  375/671 basins (148 s)
+  400/671 basins (154 s)
+  425/671 basins (158 s)
+  450/671 basins (162 s)
+  475/671 basins (170 s)
+  500/671 basins (174 s)
+  525/671 basins (179 s)
+  550/671 basins (186 s)
+  575/671 basins (189 s)
+  600/671 basins (195 s)
+  625/671 basins (201 s)
+  650/671 basins (209 s)
+  671/671 basins (229 s)
+
+Calibrated 671/671 basins
+       KGE_cal  KGE_val
+count  671.000  657.000
+mean     0.845    0.661
+std      0.134    0.732
+min     -0.374  -15.231
+25%      0.830    0.640
+50%      0.882    0.803
+75%      0.910    0.861
+max      0.981    0.980
+KGE >= 0.5: cal 0.972 | val 0.829
+
+Saved /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_cal_params/final_calibrated_params_BASE_GR2M.json
+Saved /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_cal_params/final_calibrated_params_with_KGE_BASE_GR2M.csv
+Global PHM calibration | ET BASE_GR2M | workers 128
+Inputs: 671 basins x 180 months
+Split: existing /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_global_params/basin_split.json
+Training basins 470 | test basins 201
+SCE-UA: 1188 evaluations in 60 s
+Global parameters: Smax=260.1150, Kperc=0.0174, Kb=0.9859, Cqq=0.3230
+
+[train] n = 470
+       KGE_cal  KGE_val
+count  470.000  459.000
+mean     0.402    0.328
+std      0.970    1.790
+min    -12.162  -29.001
+25%      0.489    0.472
+50%      0.637    0.630
+75%      0.709    0.716
+max      0.927    0.925
+KGE >= 0.5: cal 0.743 | val 0.715
+
+[test] n = 201
+       KGE_cal  KGE_val
+count  201.000  198.000
+mean     0.414    0.365
+std      0.649    0.746
+min     -6.300   -6.925
+25%      0.338    0.258
+50%      0.606    0.598
+75%      0.722    0.706
+max      0.922    0.930
+KGE >= 0.5: cal 0.637 | val 0.612
+
+Saved results to /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_global_params
+Basin-level PHM calibration | ET BASE_MANABE | workers 128
+Inputs: 671 basins x 180 months
+  25/671 basins (77 s)
+  50/671 basins (78 s)
+  75/671 basins (82 s)
+  100/671 basins (91 s)
+  125/671 basins (93 s)
+  150/671 basins (95 s)
+  175/671 basins (103 s)
+  200/671 basins (106 s)
+  225/671 basins (109 s)
+  250/671 basins (115 s)
+  275/671 basins (119 s)
+  300/671 basins (123 s)
+  325/671 basins (129 s)
+  350/671 basins (134 s)
+  375/671 basins (139 s)
+  400/671 basins (143 s)
+  425/671 basins (147 s)
+  450/671 basins (151 s)
+  475/671 basins (158 s)
+  500/671 basins (162 s)
+  525/671 basins (167 s)
+  550/671 basins (172 s)
+  575/671 basins (176 s)
+  600/671 basins (180 s)
+  625/671 basins (186 s)
+  650/671 basins (193 s)
+  671/671 basins (208 s)
+
+Calibrated 671/671 basins
+       KGE_cal  KGE_val
+count  671.000  657.000
+mean     0.841    0.674
+std      0.108    0.420
+min     -0.055   -4.147
+25%      0.814    0.632
+50%      0.865    0.792
+75%      0.903    0.855
+max      0.983    0.976
+KGE >= 0.5: cal 0.979 | val 0.829
+
+Saved /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_cal_params/final_calibrated_params_BASE_MANABE.json
+Saved /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_cal_params/final_calibrated_params_with_KGE_BASE_MANABE.csv
+Global PHM calibration | ET BASE_MANABE | workers 128
+Inputs: 671 basins x 180 months
+Split: existing /bighome/hdagne1/Bayesian_DA_Budyko_modeling/SCE_global_params/basin_split.json
+Training basins 470 | test basins 201

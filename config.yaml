@@ -4,23 +4,51 @@ scenario: all   # all | base | budyko | budyko_da
 paths:
   data_dir: data/processed
   result_dir: Simulation_results
-  calibrated_params: SCE_cal_params/calibrated_params.json
-  global_calibrated_params: SCE_global_params/global_calibrated_params.json
-# Data assimilation config
+  # PHM parameters from channel 1 (PHM with SAC-SMA ET given), one set for all scenarios
+  calibrated_params: SCE_cal_params/final_calibrated_params_PHM.json
+  global_calibrated_params: SCE_global_params/global_calibrated_params_PHM.json
+  basin_split_file: SCE_global_params/basin_split.json
+  # Horton Index lambda per basin (scripts/calibrate_hi_lambda.py), held fixed
+  # lambda_file: SCE_HI_params/HI_lambda_calibrated_SACSMA.json
+  # seasonal lambda (DJF, MAM, JJA, SON): use this file instead
+  lambda_file: SCE_HI_params/HI_lambda_calibrated_SACSMA_seasonal.json
+
+# Unified pipeline (python run_budyko_da_model.py). true = run the step; false = use existing files.
+# Command-line true/false (--baseflow, --phm, --tune, --simulate) overrides these.
+pipeline:
+  extract_baseflow: true    # 1  SAC-SMA MOD_RUN streamflow and baseflow
+  calibrate_lambda: true    # 1b Horton Index lambda per basin (fixed afterwards)
+  calibrate_phm: true       # 2  PHM parameters, channel 1 (SAC-SMA ET given): Smax, Kperc, Kb, Cqq, Ke
+  tune_da: true             # 3  DA tuning (NRR)
+  simulate: true            # 4  BASE / BUDYKO / BUDYKO_DA
+  param_modes: [Simulation_with_BASIN_CALIB_PARAMS, Simulation_with_GLOBAL_CAL_PARAMS]
+
+# Global (Simulation_with_GLOBAL_CAL_PARAMS) basins to simulate
+prediction:
+  target_group: test   # test | train | all
+
+# Data assimilation (Moradkhani et al., 2005, Section 2; manuscript Eqs. 4-12)
+# Forecast model: Base PHM ensemble. Observation: ET of the BUDYKO run of the
+# same basin (fixed lambda); both use the channel-1 parameters, error sd = rho * ET_B. The tune step chooses gamma, rho and nens
+# (NRR closest to 1) and writes DA_TUNING/da_tuned.json; with use_tuned: true the
+# simulation uses those values (otherwise the values below are used).
 da:
   enabled: true
-  nens: 300
-  inflation: 1.20
-  R_ET_std: 0.4      # ~25% of mean ET (1.74 mm/month)
-  R_Q_std: 0.5       # ~28% of mean Q  (1.77 mm/month)
-  R_ET_frac: 0.20    # relative floor: 20% of observation — scales with large events
-  R_Q_frac: 0.20     # relative floor: 20% of observation
-  proc_S_std: 3.0    # fine — absolute mm, 2% of typical Smax
-  proc_G_std: 5.0    # fine — absolute mm
-  P_std_frac: 0.25
-  PET_std_frac: 0.10
+  tune: false          # set automatically by the pipeline (tune step)
+  use_tuned: true
+  tune_gammas: [0.01, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75]
+  tune_rhos: [0.05, 0.10, 0.15, 0.20, 0.25]
+  tune_nens: [20, 30, 40, 50, 60, 80, 100]
+  nens: 50            # ensemble size
+  gamma: 0.05         # forcing (P, PET) error sd as fraction of value (Eq. 8)
+  rho: 0.10           # observation (ET_B) error sd as fraction of value (Eq. 10)
+  proc_std_frac: 0.0  # additive state noise, fraction of Smax
+  init_std_frac: 0.05 # initial-state ensemble spread, fraction of Smax
+  seed: 42
+  # true : the update moves water between S2 and G + Per (no water created)
+  # false: standard EnKF, water added to or removed from S2 only
+  transfer: true
 
-  
 parallel:
   enabled: true
   max_workers: -1
@@ -28,56 +56,75 @@ parallel:
 basins:
   subset: null
 
-# Default run mode if CLI not provided
-param_mode: Simulation_with_BASIN_CALIB_PARAMS   # Simulation_with_BASIN_CALIB_PARAMS | Simulation_with_GLOBAL_CAL_PARAMS
-
-# Parameter configs (canonical keys!)
-# params:
-#   CALIBRATED:
-#     use_calibrated: true
-
-# #   UNCALIBRATED:
-# #     use_calibrated: false
-# #     random_seed: 1234
-
+# Parameter blocks read by run_budyko_da_model.py (CALIBRATED = basin-level, UNCALIBRATED = global)
 params:
   CALIBRATED:
     use_calibrated: true
   UNCALIBRATED:
     use_calibrated: false
-    random_seed: 1234
-    n_trials: 10      
-    save_top_k: 5         
-    bounds:
-      Kperc: [0.1, 0.3]
-      Kb: [0.01, 0.3]
-      Ke: [0.1, 0.99]
-      Cqq: [0.1, 0.90]
-      Smax: [50, 800]
-      Gmax_factor: [0.5, 20]
-      fS0: [0.1, 0.9]
-      fG0: [0.1, 0.8]
 
 
-    # bounds:
-    #   Kperc: [0.1, 0.4]
-    #   Kb: [0.1, 0.4]
-    #   Ke: [0.2, 0.5]
-    #   Cqq: [0.1, 0.40]
-    #   Smax: [50, 800]
-    #   Gmax_factor: [0.5, 20]
-    #   fS0: [0.1, 0.9]
-    #   fG0: [0.1, 0.8]
 
-# #
-#     bounds:
-#       Kperc: [0.01, 0.80]
-#       Kb: [0.1, 0.80]
-#       Ke: [0.1, 0.80]
-#       Cqq: [0.1, 0.80]
-#       Smax: [0.2, 2000.0]
-#       Gmax_factor: [1.0, 1000.0]
 
-#       fS0: [0.05, 0.95]
-#       fG0: [0.05, 0.95]
+# # config.yaml
+# scenario: all   # all | base | budyko | budyko_da
 
+# paths:
+#   data_dir: data/processed
+#   result_dir: Simulation_results
+#   # {scenario} -> BASE (BASE scenario) or BUDYKO (BUDYKO and BUDYKO_DA)
+#   calibrated_params: SCE_cal_params/final_calibrated_params_{scenario}.json
+#   global_calibrated_params: SCE_global_params/global_calibrated_params_{scenario}.json
+#   basin_split_file: SCE_global_params/basin_split.json
+#   basin_lambda: SCE_HI_params/HI_lambda_calibrated_SACSMA.json
+#   global_lambda: SCE_global_params/global_lambda.json
+
+# # Unified pipeline (python run_budyko_da_model.py). true = run the step; false = use existing files.
+# # Command-line true/false (--lambda, --phm, --tune, --simulate) overrides these.
+# pipeline:
+#   calibrate_lambda: true    # 1  Horton Index lambda + observed baseflow
+#   calibrate_phm: true       # 2  PHM parameters (basin-level and/or global)
+#   tune_da: true             # 3  DA tuning (NRR)
+#   simulate: true            # 4  BASE / BUDYKO / BUDYKO_DA
+#   param_modes: [Simulation_with_BASIN_CALIB_PARAMS, Simulation_with_GLOBAL_CAL_PARAMS]
+
+# # Global (Simulation_with_GLOBAL_CAL_PARAMS) basins to simulate
+# prediction:
+#   target_group: test   # test | train | all
+
+# # Data assimilation (Moradkhani et al., 2005, Section 2)
+# # The tune step writes DA_TUNING/da_tuned.json; with use_tuned: true the simulation
+# # uses its gamma and nens (otherwise the values below are used).
+# # obs_error: hi_residual -> observation error from each basin's Horton Index residual (2000-2009)
+# #            carried through the inversion of Eq. 13; only gamma and nens are tuned.
+# #            rho       -> sd = rho * ET_obs, rho tuned with gamma (tune_rhos).
+# da:
+#   enabled: true
+#   tune: false          # set automatically by the pipeline (tune step)
+#   use_tuned: true
+#   tune_gammas: [0.01, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75]
+#   tune_rhos: [0.05, 0.10, 0.15, 0.20, 0.25]   # used only with obs_error: rho
+#   tune_nens: [20, 30, 40, 50, 60, 80, 100]
+#   nens: 50            # ensemble size
+#   gamma: 0.05         # forcing (P, PET) error sd as fraction of value (Eq. 12)
+#   obs_error: hi_residual  # hi_residual | rho
+#   obs_sd_min_frac: 0.05 # lower bound of the observation error sd, fraction of ET_obs (hi_residual)
+#   rho: 0.10           # observation (ET_HI) error sd as fraction of value (Eq. 13; obs_error: rho)
+#   proc_std_frac: 0.0  # additive state noise (Eq. 4), fraction of Smax
+#   init_std_frac: 0.05 # initial-state ensemble spread, fraction of Smax
+#   qb_min: 0.1         # mm/month; ET_HI missing below this observed baseflow
+#   seed: 42
+
+# parallel:
+#   enabled: true
+#   max_workers: -1
+
+# basins:
+#   subset: null
+
+# # Parameter blocks read by run_budyko_da_model.py (CALIBRATED = basin-level, UNCALIBRATED = global)
+# params:
+#   CALIBRATED:
+#     use_calibrated: true
+#   UNCALIBRATED:
+#     use_calibrated: false

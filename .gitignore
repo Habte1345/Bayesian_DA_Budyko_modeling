@@ -81,3 +81,12 @@ notebooks/notebook.ipynb
 notebooks/notebook2.ipynb
 
 all_history.txt
+Simulation_results/
+SCE_cal_params/*.feather
+data/processed/
+*.nc
+*.h5
+*.pkl
+data/input_data/
+data/processed/
+Simulation_results/

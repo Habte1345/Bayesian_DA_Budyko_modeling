@@ -1,15 +1,24 @@
 """
 Figure_4_mechanism.py  — six panels
-Row 1: (a) WB closure  (b) Ridge CV  (c) Budyko KGE vs DA KGE scatter
-Row 2: (d)(e)(f) WB flux heatmaps — Base, Budyko, DA  + shared vertical colorbar
+Row 1: (a) CV ridge plot  (b) Water-balance closure  (c) Budyko KGE vs DA KGE scatter
+Row 2: (d)(e)(f) Correlation of basin-mean fluxes — Base, Budyko, DA  + shared colorbar
 
-Panel (c): x = Budyko KGE, y = DA KGE
-           marker shape  = vegetation class (from omega thresholds)
-           marker color  = omega value (continuous, YlGn colormap)
-           xlim = ylim = (-5, 1)
+Current runs (scripts/run_simulation.py), basin-level, mm/month, 2001–2014 (2000 = warm-up):
+  BASE_MODEL/results_BASE_<gid>.feather        P, PET, ET_base, Q_obs, Q_base, Qb, S, G, dS, mass_residual
+  BUDYKO_MODEL/results_BUDYKO_<gid>.feather    P, PET, ET_budyko, Q_obs, Q_budyko, Qb, S, G, dS, mass_residual
+  BUDYKO_DA/results_BUDYKO_DA_<gid>.feather    P, PET, ET_da, Q_obs, Q_da, Qb_da, S_a, G_a, dS_forecast,
+                                               mass_residual_forecast (ensemble means)
+Seasonal Horton Index lambda: SCE_HI_params/HI_lambda_calibrated_SACSMA_seasonal.json
+  {gauge_id: {DJF, MAM, JJA, SON}} (replaces the dynamic and MLR omega of the earlier version).
+
+Panel (c): x = Budyko KGE, y = DA KGE (KGE-2012, 2001–2014)
+           marker shape = CAMELS dominant land cover (as in Figure 2)
+           marker color = basin-mean seasonal lambda (mean of DJF, MAM, JJA, SON)
 """
 
-import os, glob
+import os, io, glob, json
+import requests
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -21,13 +30,17 @@ from scipy.stats import gaussian_kde
 import matplotlib.cm as cm
 import matplotlib.colors as mcolors
 
-font_prop = FontProperties(fname=r"C:/Windows/Fonts/times.ttf")
+font_prop = FontProperties(family="Times New Roman")
 plt.rcParams["font.family"] = "Times New Roman"
 plt.rcParams["font.size"]   = 14
 
-ROOT       = r"F:\Github_repos\Bayesian_DA_Budyko_modeling"
+ROOT       = "/bighome/hdagne1/Bayesian_DA_Budyko_modeling"
 SIM        = os.path.join(ROOT,"Simulation_results","Simulation_with_BASIN_CALIB_PARAMS")
-OUT_DIR    = os.path.join(SIM,"figures")
+LAMBDA_PATH = os.path.join(ROOT,"SCE_HI_params","HI_lambda_calibrated_SACSMA_seasonal.json")
+ATTR_CSV    = os.path.join(ROOT,"data","attrs_SFET_geo_KGE.csv")      # short land-cover names
+CAMELS_ATTR_URL = ("https://www.hydroshare.org/resource/658c359b8c83494aac0f58145b1b04e6/"
+                   "data/contents/camels_attributes_v2.0.feather?download=1")
+T0, T1 = "2001-01-01", "2014-12-31"                                     # 2000 = warm-up
 DIR_BASE   = os.path.join(SIM,"BASE_MODEL")
 DIR_BUDYKO = os.path.join(SIM,"BUDYKO_MODEL")
 DIR_DA     = os.path.join(SIM,"BUDYKO_DA")
@@ -40,19 +53,30 @@ FS_TITLE = 16
 FS_TICK  = 16
 FS_ANNOT = 16
 
-# ── Vegetation classification from omega ─────────────────────────────────
-# Higher omega = more vegetated = more ET-controlled catchment
-VEG_BINS   = [0,    2.0,      2.6,       3.0,   3.5,   4.0,   99]
-VEG_LABELS = ["GL","WS + SL","CL/NVM",  "MF",  "DBF", "EF"]
+# ── Dominant land cover (CAMELS attributes), same classes as Figure 2 ────
+VEG_LABELS = ["GL","WS + SL","CL/NVM","MF","DBF","EF"]
 VEG_MARKERS= {"GL":"o","WS + SL":"s","CL/NVM":"D","MF":"^","DBF":"P","EF":"*"}
-VEG_DESC   = {
-    "GL":      "Grassland",
-    "WS + SL": "Woody Savanna + Shrubland",
-    "CL/NVM":  "Cropland / Non-vegetated",
-    "MF":      "Mixed Forest",
-    "DBF":     "Deciduous Broadleaf Forest",
-    "EF":      "Evergreen Forest",
-}
+SEASONS    = ["DJF","MAM","JJA","SON"]
+
+def load_land_cover():
+    r = requests.get(CAMELS_ATTR_URL, timeout=120); r.raise_for_status()
+    camels = gpd.read_feather(io.BytesIO(r.content))
+    if "gauge_id" not in camels.columns: camels = camels.reset_index()
+    camels["gid"] = camels["gauge_id"].astype(str).str.zfill(8)
+    csv = pd.read_csv(ATTR_CSV, usecols=["dom_land_cover","dom_land_cover_short"], dtype=str)
+    pairs = csv.dropna().apply(lambda c: c.str.strip()).drop_duplicates()
+    short = dict(zip(pairs["dom_land_cover"], pairs["dom_land_cover_short"]))
+    return camels.set_index("gid")["dom_land_cover"].astype(str).str.strip().map(short)
+
+def load_seasonal_lambda():
+    with open(LAMBDA_PATH) as f: raw = json.load(f)
+    return pd.DataFrame({str(k).zfill(8): v for k, v in raw.items()}).T[SEASONS].astype(float)
+
+def read_eval(fp):
+    """Result file limited to the evaluation period (2001–2014)."""
+    df = pd.read_feather(fp)
+    df["time"] = pd.to_datetime(df["time"])
+    return df[(df["time"] >= T0) & (df["time"] <= T1)].reset_index(drop=True)
 
 def ls(d, pat):   return sorted(glob.glob(os.path.join(d, pat)))
 def bid(fp, pfx): return os.path.basename(fp).replace(".feather","").replace(pfx,"")
@@ -66,14 +90,16 @@ def bm(col):
     return float(np.nanmean(v)) if v.size > 0 else np.nan
 
 def kge_score(o, s):
+    """KGE-2012 (Kling et al., 2012), as in scripts/calibration.py."""
     o = safe_arr(o); s = safe_arr(s)
     mask = np.isfinite(o) & np.isfinite(s)
-    if mask.sum() < 10: return np.nan
+    if mask.sum() < 24: return np.nan
     o, s = o[mask], s[mask]
+    if o.mean() <= 0 or s.mean() <= 0 or o.std() == 0 or s.std() == 0: return np.nan
     r = np.corrcoef(o, s)[0,1]
-    a = s.std()/(o.std()+1e-12)
-    b = s.mean()/(o.mean()+1e-12)
-    return float(1-np.sqrt((r-1)**2+(a-1)**2+(b-1)**2))
+    g = (s.std()/s.mean())/(o.std()/o.mean())
+    b = s.mean()/o.mean()
+    return float(1-np.sqrt((r-1)**2+(g-1)**2+(b-1)**2))
 
 def cv_of(col):
     v = safe_arr(col); v = v[np.isfinite(v)]
@@ -81,54 +107,49 @@ def cv_of(col):
     m = np.nanmean(v); s = np.nanstd(v, ddof=1)
     return np.nan if (not np.isfinite(m) or m==0) else float(s/abs(m))
 
-def omega_to_veg(omega):
-    for i in range(len(VEG_BINS)-1):
-        if VEG_BINS[i] <= omega < VEG_BINS[i+1]:
-            return VEG_LABELS[i]
-    return VEG_LABELS[-1]
-
-
 # ════════════════════════════════════════════════════════════════════════
-# PANEL (a) — Water-balance closure
+# PANEL (b) — Water-balance closure, mean |P - ET - Q - dS| per basin (2001–2014)
+#   from the mass-residual columns written by the runs
 # ════════════════════════════════════════════════════════════════════════
 WB_CFG = {
-    "Base":   (DIR_BASE,   "results_BASE_",      "ET_ke", "Q_base",   "dS_base"),
-    "Budyko": (DIR_BUDYKO, "results_BUDYKO_",    "ET_B",  "Q_budyko", "dS_budyko"),
-    "DA":     (DIR_DA,     "results_BUDYKO_DA_", "ET_ass","Q_ass",    "dS_ass"),
+    "Base":   (DIR_BASE,   "results_BASE_",      "mass_residual"),
+    "Budyko": (DIR_BUDYKO, "results_BUDYKO_",    "mass_residual"),
+    "DA":     (DIR_DA,     "results_BUDYKO_DA_", "mass_residual_forecast"),
 }
 
 def compute_wb():
     out = {}
-    for sc,(d,pf,et,q,ds) in WB_CFG.items():
+    for sc,(d,pf,col) in WB_CFG.items():
         res = []
         for fp in ls(d, f"{pf}*.feather"):
             try:
-                df = pd.read_feather(fp)
-                if not all(c in df.columns for c in ["P",et,q,ds]): continue
-                r = (safe_arr(df["P"]) - safe_arr(df[et])
-                     - safe_arr(df[q])  - safe_arr(df[ds]))
+                df = read_eval(fp)
+                if col not in df.columns: continue
+                r = safe_arr(df[col])
                 r = r[np.isfinite(r)]
                 if r.size: res.append(float(np.mean(np.abs(r))))
             except: pass
         out[sc] = np.array(res)
-        print(f"  WB {sc}: {len(res)} basins")
+        print(f"  WB {sc}: {len(res)} basins, median {np.nanmedian(out[sc]):.2e}, "
+              f"max {np.nanmax(out[sc]):.2e} mm/month")
     return out
 
 def plot_wb(ax, wb):
-    bp = ax.boxplot([wb[s] for s in SCEN_ORDER],
+    SCALE = 1e14                       # residuals are rounding error (~1e-14 mm/month)
+    bp = ax.boxplot([wb[s] * SCALE for s in SCEN_ORDER],
                     positions=[1,2,3], widths=0.5,
                     patch_artist=True, showfliers=False)
     for patch,s in zip(bp["boxes"],SCEN_ORDER):
         patch.set_facecolor(SCEN_COLORS[s]); patch.set_alpha(0.65)
     for med in bp["medians"]: med.set(color="black", linewidth=2)
     for i,s in enumerate(SCEN_ORDER):
-        m = float(np.nanmedian(wb[s]))
-        ax.text(i+1, m, f"{m:.2f}", ha="center", va="bottom",
+        m = float(np.nanmedian(wb[s])) * SCALE
+        ax.text(i+1, m, f"{m:.1f}", ha="center", va="bottom",
                 fontsize=FS_ANNOT+1, fontweight="bold")
     ax.set_xticks([1,2,3])
     ax.set_xticklabels(SCEN_ORDER, fontsize=FS_TICK)
     ax.tick_params(axis="y", labelsize=FS_TICK)
-    ax.set_ylabel("|P − ET − Q − ΔS| [mm/month]", fontsize=16)
+    ax.set_ylabel(r"|P − ET − Q − ΔS| [10$^{-14}$ mm/month]", fontsize=16)
     ax.set_title("(b)", loc="left",
                  fontweight="bold", fontsize=FS_TITLE)
     # ax.spines["top"].set_visible(False)
@@ -138,49 +159,52 @@ def plot_wb(ax, wb):
 # ════════════════════════════════════════════════════════════════════════
 # PANEL (b) — Ridge plot CV
 # ════════════════════════════════════════════════════════════════════════
-TARGET_COLS    = ["Q_obs","ET_ke","Q_base","ET_B","omega_true","omega_MLR",
-                  "Q_budyko","S_ens","G_ens","ET_ens","Q_ens"]
-VARIABLE_ORDER = ["Q_obs","omega_true","omega_MLR","ET_ke","ET_B","ET_ens",
-                  "Q_base","Q_budyko","Q_ens","S_ens","G_ens"]
-VAR_LABEL = {
-    "Q_obs":    "Q (Obs)",    "ET_ke":   "ET (Base)",
-    "Q_base":   "Q (Base)",   "ET_B":    "ET (Budyko)",
-    "Q_budyko": "Q (Budyko)", "ET_ens":  "ET (DA)",
-    "Q_ens":    "Q (DA)",     "S_ens":   "S (DA)",
-    "G_ens":    "G (DA)",
-    "omega_true": r"$\omega$ (True)",
-    "omega_MLR":  r"$\omega$ (MLR)",
+# variable key -> (run folder key, column)
+CV_SOURCES = {
+    "Q_obs":     ("Base",   "Q_obs"),
+    "Q_base":    ("Base",   "Q_base"),    "Q_budyko":  ("Budyko", "Q_budyko"),  "Q_da":  ("DA", "Q_da"),
+    "ET_base":   ("Base",   "ET_base"),   "ET_budyko": ("Budyko", "ET_budyko"), "ET_da": ("DA", "ET_da"),
+    "Qb_base":   ("Base",   "Qb"),        "Qb_budyko": ("Budyko", "Qb"),        "Qb_da": ("DA", "Qb_da"),
+    "S_base":    ("Base",   "S"),         "S_budyko":  ("Budyko", "S"),         "S_da":  ("DA", "S_a"),
+    "G_base":    ("Base",   "G"),         "G_budyko":  ("Budyko", "G"),         "G_da":  ("DA", "G_a"),
 }
+VARIABLE_ORDER = ["Q_obs","lam_seasonal",
+                  "Q_base","Q_budyko","Q_da",
+                  "ET_base","ET_budyko","ET_da",
+                  "Qb_base","Qb_budyko","Qb_da",
+                  "S_base","S_budyko","S_da",
+                  "G_base","G_budyko","G_da"]
+TARGET_COLS = VARIABLE_ORDER
+VAR_LABEL = {
+    "Q_obs": "Q (Obs)", "lam_seasonal": r"$\lambda$ (seasonal)",
+    "Q_base": "Q (Base)",   "Q_budyko": "Q (Budyko)",   "Q_da": "Q (DA)",
+    "ET_base": "ET (Base)", "ET_budyko": "ET (Budyko)", "ET_da": "ET (DA)",
+    "Qb_base": r"Q$_b$ (Base)", "Qb_budyko": r"Q$_b$ (Budyko)", "Qb_da": r"Q$_b$ (DA)",
+    "S_base": "S (Base)",   "S_budyko": "S (Budyko)",   "S_da": "S (DA)",
+    "G_base": "G (Base)",   "G_budyko": "G (Budyko)",   "G_da": "G (DA)",
+}
+CV_DIRS = {"Base": (DIR_BASE, "results_BASE_"), "Budyko": (DIR_BUDYKO, "results_BUDYKO_"),
+           "DA": (DIR_DA, "results_BUDYKO_DA_")}
 
-def build_cv_data():
+def build_cv_data(lam_s):
     cv_list = {}
-    for fp in ls(DIR_BASE,"results_BASE_*.feather"):
-        basin = bid(fp,"results_BASE_")
-        try: df = pd.read_feather(fp)
-        except: continue
-        cvs = cv_list.get(basin,{})
-        for c in ("Q_obs","ET_ke","Q_base"):
-            if c in df.columns: cvs[c] = cv_of(df[c])
-        cv_list[basin] = cvs
+    for run,(d,pfx) in CV_DIRS.items():
+        for fp in ls(d, f"{pfx}*.feather"):
+            basin = bid(fp, pfx)
+            try: df = read_eval(fp)
+            except: continue
+            cvs = cv_list.get(basin, {})
+            for key,(r,col) in CV_SOURCES.items():
+                if r == run and col in df.columns:
+                    v = safe_arr(df[col])
+                    if col == "Q_obs": v = v[v > -10]
+                    cvs[key] = cv_of(v)
+            cv_list[basin] = cvs
 
-    for fp in ls(DIR_BUDYKO,"results_BUDYKO_*.feather"):
-        basin = bid(fp,"results_BUDYKO_")
-        try: df = pd.read_feather(fp)
-        except: continue
-        cvs = cv_list.get(basin,{})
-        for c in ("omega_true","omega_MLR","ET_B","Q_budyko"):
-            if c in df.columns: cvs[c] = cv_of(df[c])
-        cv_list[basin] = cvs
-
-    for fp in ls(DIR_DA,"enkf_ensemble_BUDYKO_DA_*.feather"):
-        basin = bid(fp,"enkf_ensemble_BUDYKO_DA_")
-        try: df = pd.read_feather(fp)
-        except: continue
-        cvs = cv_list.get(basin,{})
-        for out,src in [("ET_ens","ET_ens_mean"),("Q_ens","Q_ens_mean"),
-                         ("S_ens","S_ens_mean"),("G_ens","G_ens_mean")]:
-            if src in df.columns: cvs[out] = cv_of(df[src])
-        cv_list[basin] = cvs
+    # seasonal lambda: CV over the four seasons of each basin
+    for basin in cv_list:
+        if basin in lam_s.index:
+            cv_list[basin]["lam_seasonal"] = cv_of(lam_s.loc[basin].to_numpy())
 
     cv_df = pd.DataFrame.from_dict(cv_list, orient="index")
     cv_df.index.name = "basin"
@@ -205,7 +229,7 @@ def plot_ridge(ax, cv_long, levels):
         else f"μ={r['mean_cv']:.2f}, var={r['var_cv']:.2f}", axis=1)
 
     x_grid = np.linspace(-1, 5, 500)
-    rc = cm.get_cmap("jet", len(levels))
+    rc = plt.get_cmap("jet", len(levels))
     vc = {v: rc(i) for i,v in enumerate(levels)}
 
     for i,var in enumerate(levels):
@@ -221,7 +245,7 @@ def plot_ridge(ax, cv_long, levels):
 
     ax.set_yticks(range(len(levels)))
     ax.set_yticklabels([VAR_LABEL[v] for v in levels],
-                       fontproperties=font_prop, fontsize=FS_TICK)
+                       fontproperties=font_prop, fontsize=FS_TICK-3)   # 17 rows
     ax.set_xlabel("CV", fontsize=FS)
     ax.tick_params(axis="x", labelsize=FS_TICK)
     # ax.spines["top"].set_visible(False)
@@ -231,75 +255,44 @@ def plot_ridge(ax, cv_long, levels):
     for i,var in enumerate(levels):
         lab = stats.loc[stats["variable"]==var,"label"].values
         ax.text(5, i+0.4, lab[0] if lab.size else "μ=NA",
-                ha="right", va="bottom", fontsize=14,
+                ha="right", va="bottom", fontsize=11,
                 fontproperties=font_prop)
 
 
 # ════════════════════════════════════════════════════════════════════════
 # PANEL (c) — Budyko KGE vs DA KGE
-#   marker shape = vegetation class (from omega thresholds)
-#   marker color = omega value (YlGn continuous colormap)
-#   xlim = ylim = (-5, 1)
+#   marker shape = CAMELS dominant land cover
+#   marker color = basin-mean seasonal lambda (jet)
+#   xlim = ylim = (-1, 1)
 # ════════════════════════════════════════════════════════════════════════
-def build_kge_scatter():
-    base_data, budyko_data, da_data = {}, {}, {}
-
-    for fp in ls(DIR_BASE,"results_BASE_*.feather"):
-        basin = bid(fp,"results_BASE_")
-        try: df = pd.read_feather(fp)
-        except: continue
-        if not all(c in df.columns for c in
-                   ("time","Q_obs","Q_base","omega_true")): continue
-        base_data[basin] = df.set_index("time") if "time" in df.columns else df
-
+def build_kge_scatter(lam_s, land_cover):
+    budyko_data, da_data = {}, {}
     for fp in ls(DIR_BUDYKO,"results_BUDYKO_*.feather"):
         basin = bid(fp,"results_BUDYKO_")
-        try: df = pd.read_feather(fp)
+        try: df = read_eval(fp)
         except: continue
-        if not all(c in df.columns for c in ("time","Q_obs","Q_budyko")): continue
-        budyko_data[basin] = df.set_index("time") if "time" in df.columns else df
-
+        if all(c in df.columns for c in ("Q_obs","Q_budyko")): budyko_data[basin] = df
     for fp in ls(DIR_DA,"results_BUDYKO_DA_*.feather"):
         basin = bid(fp,"results_BUDYKO_DA_")
-        try: df = pd.read_feather(fp)
+        try: df = read_eval(fp)
         except: continue
-        if not all(c in df.columns for c in ("time","Q_obs","Q_ass")): continue
-        da_data[basin] = df.set_index("time") if "time" in df.columns else df
-
-    print(f"  Base:{len(base_data)}  Budyko:{len(budyko_data)}  DA:{len(da_data)}")
+        if all(c in df.columns for c in ("Q_obs","Q_da")): da_data[basin] = df
+    print(f"  Budyko:{len(budyko_data)}  DA:{len(da_data)}")
 
     recs = {}
-    for basin, bdf in base_data.items():
-        omega = bm(bdf["omega_true"])
-
-        kg_bud = np.nan
-        if basin in budyko_data:
-            budf = budyko_data[basin]
-            common = bdf.index.intersection(budf.index)
-            if len(common) >= 10:
-                kg_bud = kge_score(bdf.loc[common,"Q_obs"].values,
-                                   budf.loc[common,"Q_budyko"].values)
-
-        kg_da = np.nan
-        if basin in da_data:
-            dadf = da_data[basin]
-            common = bdf.index.intersection(dadf.index)
-            if len(common) >= 10:
-                kg_da = kge_score(bdf.loc[common,"Q_obs"].values,
-                                  dadf.loc[common,"Q_ass"].values)
-
-        if np.isfinite(kg_bud) and np.isfinite(kg_da) and np.isfinite(omega):
-            recs[basin] = {
-                "kge_budyko": kg_bud,
-                "kge_da":     kg_da,
-                "omega":      omega,
-                "veg":        omega_to_veg(omega),
-            }
+    for basin in sorted(set(budyko_data) & set(da_data)):
+        kg_bud = kge_score(budyko_data[basin]["Q_obs"], budyko_data[basin]["Q_budyko"])
+        kg_da  = kge_score(da_data[basin]["Q_obs"],     da_data[basin]["Q_da"])
+        lam    = float(lam_s.loc[basin].mean()) if basin in lam_s.index else np.nan
+        veg    = land_cover.get(basin, np.nan)
+        if np.isfinite(kg_bud) and np.isfinite(kg_da) and np.isfinite(lam) and veg in VEG_LABELS:
+            recs[basin] = {"kge_budyko": kg_bud, "kge_da": kg_da, "lam": lam, "veg": veg}
 
     df_out = pd.DataFrame.from_dict(recs, orient="index")
     print(f"  Scatter basins: {len(df_out)}")
     if len(df_out) > 0:
-        print(f"  Veg counts:\n{df_out['veg'].value_counts()}")
+        print(f"  Land-cover counts:\n{df_out['veg'].value_counts()}")
+        print(f"  DA above Budyko (above 1:1): {100*np.mean(df_out['kge_da'] > df_out['kge_budyko']):.0f}%")
     return df_out
 
 def plot_scatter(ax, sdf):
@@ -312,9 +305,7 @@ def plot_scatter(ax, sdf):
         return
 
     cmap  = plt.cm.jet
-    omega_vals = sdf["omega"]
-    norm  = mcolors.Normalize(vmin=0.5,
-                               vmax=3.5)
+    norm  = mcolors.Normalize(vmin=0.1, vmax=1.0)
 
     sc = None
     for veg in VEG_LABELS:
@@ -322,7 +313,7 @@ def plot_scatter(ax, sdf):
         if len(grp) == 0: continue
         mk = VEG_MARKERS[veg]
         sc = ax.scatter(grp["kge_budyko"], grp["kge_da"],
-                        c=grp["omega"], cmap=cmap, norm=norm,
+                        c=grp["lam"], cmap=cmap, norm=norm,
                         marker=mk, s=55, alpha=0.85,
                         edgecolors="gray", linewidths=0.4, zorder=4)
 
@@ -341,11 +332,10 @@ def plot_scatter(ax, sdf):
     #         bbox=dict(boxstyle="round,pad=0.3", facecolor="#e8f9ee",
     #                   edgecolor="#1a6e1a", alpha=0.85))
 
-    # Colorbar for omega
+    # Colorbar for lambda
     if sc is not None:
-        cb = plt.colorbar(sc,ax=ax,fraction=0.04,pad=0.02,shrink=1.0,aspect=35,extend="max")
-        # cb.set_label(r"MLR$_{\omega}$", fontsize=FS_TICK)
-        cb.set_label(r"$\omega_{\mathrm{MLR}}$", fontsize=FS_TICK)
+        cb = plt.colorbar(sc,ax=ax,fraction=0.04,pad=0.02,shrink=1.0,aspect=35)
+        cb.set_label(r"$\lambda$ (mean of seasons)", fontsize=FS_TICK)
         cb.ax.tick_params(labelsize=FS_TICK-1)
 
     # Marker legend for vegetation classes
@@ -360,9 +350,9 @@ def plot_scatter(ax, sdf):
     ax.legend(handles=leg_handles, title="Vegetation types",
               frameon=1, fontsize=12,
               title_fontsize=14,
-              loc="lower right", ncol=1)
+              loc="upper left", ncol=1)
 
-    ax.set_xlim(-10, 1.2); ax.set_ylim(-10, 1.2)
+    ax.set_xlim(-1, 1); ax.set_ylim(-1, 1)
     ax.set_xlabel("Budyko", fontsize=FS)
     ax.set_ylabel("DA",     fontsize=FS)
     ax.tick_params(labelsize=FS_TICK)
@@ -378,24 +368,23 @@ def plot_scatter(ax, sdf):
 FLUX_CFG = {
     "Base":   {"dir":DIR_BASE,   "pat":"results_BASE_*.feather",
                "pfx":"results_BASE_",
-               "cols":{"P":"P","PET":"PET","ET":"ET_ke","Q_obs":"Q_obs",
-                        "Q_sim":"Q_base","S":"S_base","G":"G_base","dS":"dS_base"}},
+               "cols":{"P":"P","PET":"PET","ET":"ET_base","Q_obs":"Q_obs",
+                        "Q_sim":"Q_base","Q_b":"Qb","S":"S","G":"G"}},
     "Budyko": {"dir":DIR_BUDYKO, "pat":"results_BUDYKO_*.feather",
                "pfx":"results_BUDYKO_",
-               "cols":{"P":"P","PET":"PET","ET":"ET_B","Q_obs":"Q_obs",
-                        "Q_sim":"Q_budyko","S":"S_budyko",
-                        "G":"G_budyko","dS":"dS_budyko"}},
+               "cols":{"P":"P","PET":"PET","ET":"ET_budyko","Q_obs":"Q_obs",
+                        "Q_sim":"Q_budyko","Q_b":"Qb","S":"S","G":"G"}},
     "DA":     {"dir":DIR_DA,     "pat":"results_BUDYKO_DA_*.feather",
                "pfx":"results_BUDYKO_DA_",
-               "cols":{"P":"P","PET":"PET","ET":"ET_ass","Q_obs":"Q_obs",
-                        "Q_sim":"Q_ass","S":"S_ass","G":"G_ass","dS":"dS_ass"}},
+               "cols":{"P":"P","PET":"PET","ET":"ET_da","Q_obs":"Q_obs",
+                        "Q_sim":"Q_da","Q_b":"Qb_da","S":"S_a","G":"G_a"}},
 }
 
 def build_flux_df(cfg):
     recs = {}
     for fp in ls(cfg["dir"], cfg["pat"]):
         basin = bid(fp, cfg["pfx"])
-        try: df = pd.read_feather(fp)
+        try: df = read_eval(fp)
         except: continue
         recs[basin] = {lbl: bm(df[src])
                        for lbl,src in cfg["cols"].items()
@@ -440,15 +429,18 @@ def plot_heatmap(ax, df, title, border_col, show_ylabel=True):
 # ════════════════════════════════════════════════════════════════════════
 # MAIN
 # ════════════════════════════════════════════════════════════════════════
-def plot_mechanism_figure(out_dir, fname="Figure_5"):
+def plot_mechanism_figure():
+    lam_s = load_seasonal_lambda()
+    land_cover = load_land_cover()
+
     print("Computing WB residuals...")
     wb = compute_wb()
 
     print("Building CV data for ridge plot...")
-    cv_long, levels = build_cv_data()
+    cv_long, levels = build_cv_data(lam_s)
 
     print("Building KGE scatter data...")
-    sdf = build_kge_scatter()
+    sdf = build_kge_scatter(lam_s, land_cover)
 
     print("Building flux DataFrames for heatmaps...")
     flux_dfs = {sc: build_flux_df(FLUX_CFG[sc])
@@ -488,16 +480,12 @@ def plot_mechanism_figure(out_dir, fname="Figure_5"):
     # Shared vertical colorbar at right of (f)
     # cb = fig.colorbar(last_im, ax=ax_f, orientation="vertical",
     #                 fraction=0.046, pad=0.02, shrink=1.2, extend="max")
-    cb = fig.colorbar(last_im,ax=ax_f,orientation="vertical",fraction=0.046,pad=0.02,shrink=1.0,aspect=35,extend="max")
+    cb = fig.colorbar(last_im,ax=ax_f,orientation="vertical",fraction=0.046,pad=0.02,shrink=1.0,aspect=35)
     cb.set_label("Pearson r", fontsize=FS)
     cb.ax.tick_params(labelsize=FS_TICK)
 
-    os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"{fname}.png")
-    fig.savefig(path, dpi=600, bbox_inches="tight")
-    print(f"  Saved: {path}")
     plt.show(fig)
     return fig
 
 
-plot_mechanism_figure(OUT_DIR)
+fig = plot_mechanism_figure()

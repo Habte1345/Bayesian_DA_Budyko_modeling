@@ -1,1002 +1,2403 @@
+
 """
-run_simulation.py — Basin-scale hydrological simulation driver (SAC-SMA version).
+run_simulation.py — basin-level simulation engine (param_mode CALIBRATED,
+"Simulation_with_BASIN_CALIB_PARAMS"), called by run_budyko_da_model.py.
 
-Input files required (all feather, columns = basin IDs, index = time)
-----------------------------------------------------------------------
-PRCP.feather          precipitation
-PotEvap.feather       potential ET
-ET_sacsma.feather     actual ET simulated by SAC-SMA  ← replaces ET_ke / Evap
-Q_SACSMA.feather      streamflow simulated by SAC-SMA ← used as reference
-Q_USGS.feather        observed USGS streamflow        ← evaluation target
-M.feather             vegetation / moisture index     ← omega MLR
-slope.feather         terrain slope                   ← omega MLR
+Parameters per basin from channel 1 (calibration.py: PHM with SAC-SMA ET given,
+calibrated against SAC-SMA MOD_RUN; Ke from the same run): one set used unchanged by all
+scenarios (channel 2). lambda per basin from scripts/calibrate_hi_lambda.py
+(paths.lambda_file), held fixed.
 
-NOT required (removed vs NLDAS version)
-----------------------------------------
-EVap.feather, Qsb.feather, SoilM_0_200cm.feather
+Scenarios (channel 2: the same PHM, ET from each formulation, parameters fixed)
+    BASE       ET = Ke * PET * min(1, S / Smax)
+    BUDYKO     Horton Index ET (Abeshu & Li, 2021, Eq. 13) with the fixed lambda and the
+               PHM's own Qb
+    BUDYKO_DA  state EnKF (Moradkhani et al., 2005, Section 2; src/enkf.py; manuscript
+               Eqs. 4-12): the Base PHM ensemble is the forecast (ET_ke); the observation
+               ET_B is the monthly ET of the BUDYKO run
 
-Three scenarios
----------------
-BASE        two-store model forced with ET = ET_sacsma (SAC-SMA physically modelled ET)
-BUDYKO      two-store model forced with ET = ET_B (Fu–Budyko equation)
-BUDYKO_DA   state-only EnSRF: assimilates ET_sacsma as observation into [S, G] states
-            + optionally assimilates Q_USGS as a second sequential update
+Evaluation      KGE against USGS streamflow (Q_USGS)
+Inputs/model    shared with scripts/calibration.py (same data, warm-up, periods, KGE).
 
-Design notes
-------------
-* The two-store bucket model propagates [S, G] internally in the EnKF.
-  S_init / G_init / Smax / Gmax come from calibrated_params.json as before.
-* ET_sacsma is the assimilation OBSERVATION in DA (replaces ET_B).
-  ET_B from Budyko is still computed for the BUDYKO scenario and is stored
-  as a diagnostic column in DA results.
-* All three EnKF fixes from the previous version are retained:
-    FIX 1  P_eff capped at P for Budyko ET computation
-    FIX 2  proc_S_std / proc_G_std treated as fractions of Smax/Gmax
-    FIX 3  Innovation outlier rejection with relative floor
+Outputs (<result_dir>/<SCENARIO folder>/)
+    results_<SCENARIO>_<basin>.feather   monthly P, PET, ET, Q_obs, Q_sim, Qs (quickflow Qq), Qb,
+                                          Perc, S, G, dS, mass_residual
+    metrics_<SCENARIO>.csv               KGE_cal (2001-2009), KGE_val (2010-2014),
+                                          KGE_all and NSE_all (2001-2014), max |mass residual|
+  BUDYKO_DA additionally: forecast (prior) ensemble mean/sd/percentiles of Q and ET,
+  open-loop (Base ensemble without updates) Q and ET, ET_obs (ET_B) and its error sd,
+  end-of-month S and G, the G-S2 water transfer of the update (increment), innovations;
+  metrics for the DA forecast and the
+  open loop, NRR of the ET ensemble.
 """
 
 from __future__ import annotations
 
-import hashlib
+import json
 import logging
 import os
 import sys
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from multiprocessing import cpu_count
+import time
+from multiprocessing import cpu_count, get_context
 
-import json
 import numpy as np
 import pandas as pd
-from tqdm import tqdm
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
+SCRIPT_DIR = os.path.join(PROJECT_ROOT, "scripts")
+for p in (PROJECT_ROOT, SCRIPT_DIR):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
-from src.model import ModelParams, two_store_model_step
-from src.budyko import BudykoModelEstimator
-from src.enkf import (
-    EnKFConfig,
-    enkf_analysis_step,
-    enkf_forecast_step_states,
-)
-from src.metrics import calculate_kge, calculate_nse
+import calibration as cal  # noqa: E402  (shared data loading, warm-up, periods, KGE)
+from src.enkf import EnKFConfig, nrr, run_enkf, tune_basin  # noqa: E402
+from src.model import run_model  # noqa: E402
 
 
 # =========================================================
-# PROCESS-LOCAL GLOBALS
+# Scenario helpers (unchanged interface)
 # =========================================================
-_GLOBAL: dict = {
-    "PET_df":            None,
-    "Rainf_df":          None,
-    "ET_sacsma_df":      None,   # SAC-SMA actual ET  ← NEW
-    "Q_sacsma_df":       None,   # SAC-SMA streamflow ← NEW
-    "Q_usgs_df":         None,
-    "M_df":              None,
-    "Slp_df":            None,
-    "common_cols":       None,
-    "idx":               None,
-    "calibrated_params": None,
-    "omega_mlr_beta":    None,
-}
-
-
-# =========================================================
-# HELPERS
-# =========================================================
-
 def scenario_folder_name(scenario: str) -> str:
     s = str(scenario).strip().upper()
-    if s == "BASE":   return "BASE_MODEL"
-    if s == "BUDYKO": return "BUDYKO_MODEL"
-    if s in ["BUDYKO_DA", "BUDYKO+DA", "DA", "ENKF"]:
-        return "BUDYKO_DA"
-    return f"{s}_SCENARIO"
+    return {"BASE": "BASE_MODEL", "BUDYKO": "BUDYKO_MODEL", "BUDYKO_DA": "BUDYKO_DA"}.get(s, f"{s}_SCENARIO")
 
 
 def normalize_scenario_key(s: str) -> str:
     s = str(s).strip().upper()
     mapping = {
-        "ALL": "ALL", "BASE": "BASE", "BASE_MODEL": "BASE",
-        "BASE-MODEL": "BASE", "BUDYKO": "BUDYKO",
-        "BUDYKO_MODEL": "BUDYKO", "BUDYKO-MODEL": "BUDYKO",
-        "BUDYKO_DA": "BUDYKO_DA", "BUDYKO_DA_MODEL": "BUDYKO_DA",
-        "BUDYKO+DA": "BUDYKO_DA", "DA": "BUDYKO_DA",
-        "ENKF": "BUDYKO_DA", "ASSIMILATION": "BUDYKO_DA",
+        "ALL": "ALL", "BASE": "BASE", "BASE_MODEL": "BASE", "BASE-MODEL": "BASE",
+        "BUDYKO": "BUDYKO", "BUDYKO_MODEL": "BUDYKO", "BUDYKO-MODEL": "BUDYKO",
+        "BUDYKO_DA": "BUDYKO_DA", "BUDYKO_DA_MODEL": "BUDYKO_DA", "BUDYKO+DA": "BUDYKO_DA",
+        "DA": "BUDYKO_DA", "ENKF": "BUDYKO_DA", "ASSIMILATION": "BUDYKO_DA",
     }
     if s not in mapping:
         raise ValueError(f"Unknown scenario: {s!r}")
     return mapping[s]
 
 
-def _stable_seed(basin_id: str) -> int:
-    """Reproducible 32-bit seed from basin ID string (MD5, not hash())."""
-    digest = hashlib.md5(basin_id.encode()).digest()
-    return int.from_bytes(digest[:4], byteorder="little")
+def scenarios_from_cfg(cfg: dict) -> list[str]:
+    s = normalize_scenario_key(cfg["scenario"])
+    return ["BASE", "BUDYKO", "BUDYKO_DA"] if s == "ALL" else [s]
 
 
-def load_feather_df(fname: str, ddir: str) -> pd.DataFrame:
-    """
-    Load a feather file and normalise the time axis to a DatetimeIndex
-    named 'time'.
+def resolve_path(template: str, scenario: str | None = None) -> str:
+    path = template.format(scenario=scenario) if scenario else template
+    return path if os.path.isabs(path) else os.path.join(PROJECT_ROOT, path)
 
-    Handles three layouts present in this project:
-      1. 'Date' column  -> PotEvap, Rainf, Q_SACSMA, Q_USGS, Evap
-      2. 'time' column  -> M
-      3. DatetimeIndex already set -> slope
-    """
-    path = os.path.join(ddir, fname)
+
+def load_json(path: str) -> dict:
     if not os.path.exists(path):
-        logging.warning(f"File not found: {path}. Returning empty DataFrame.")
-        return pd.DataFrame()
-    df = pd.read_feather(path).dropna(axis=1, how="all")
-    for candidate in ("Date", "date", "time", "TIME"):
-        if candidate in df.columns:
-            df[candidate] = pd.to_datetime(df[candidate])
-            df = df.set_index(candidate)
-            df.index.name = "time"
-            return df
-    if isinstance(df.index, pd.DatetimeIndex):
-        df.index.name = "time"
-        return df
-    return df
-
-
-def _init_worker(global_payload: dict) -> None:
-    _GLOBAL.update(global_payload)
+        raise FileNotFoundError(f"Not found: {path}\nRun the corresponding calibration first.")
+    with open(path) as f:
+        return json.load(f)
 
 
 # =========================================================
-# DATA LOADING
+# One basin, one scenario (shared with the global engine)
 # =========================================================
+def nse(obs: np.ndarray, sim: np.ndarray) -> float:
+    m = np.isfinite(obs) & np.isfinite(sim)
+    o, s = obs[m], sim[m]
+    if o.size < cal.MIN_VALID_MONTHS or o.var() == 0:
+        return np.nan
+    return 1.0 - np.sum((o - s) ** 2) / np.sum((o - o.mean()) ** 2)
 
-def load_all_inputs(DATA_DIR: str) -> dict:
+
+def simulate_basin(args) -> dict | None:
+    """args = (basin, scenario, x (param dict), lam, result_dir, extra metric fields)."""
+    b, scenario, x, lam, result_dir, extra = args
+    D = cal._D
+    j = D["col"][b]
+    P, Ep, Qobs = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j]
+
+    out = cal.simulate(P, Ep, cal.make_params(x, lam), scenario)
+    tag = scenario.lower()
+    df = pd.DataFrame({
+        "time": D["idx"], "P": P, "PET": Ep,
+        f"ET_{tag}": out["E"], "Q_obs": Qobs, f"Q_{tag}": out["Q"],
+        "Qs": out["Qs"], "Qb": out["Qb"], "Perc": out["Perc"],
+        "S": out["S"], "G": out["G"], "dS": out["dS"], "mass_residual": out["mass_residual"],
+    })
+    df.to_feather(os.path.join(result_dir, f"results_{scenario}_{b}.feather"))
+
+    q = out["Q"]
+    eval_mask = D["cal"] | D["val"]
+    return {"gauge_id": b, "scenario": scenario, **extra,
+            "KGE_cal": cal.kge_2012(Qobs[D["cal"]], q[D["cal"]]),
+            "KGE_val": cal.kge_2012(Qobs[D["val"]], q[D["val"]]),
+            "KGE_all": cal.kge_2012(Qobs[eval_mask], q[eval_mask]),
+            "NSE_all": nse(Qobs[eval_mask], q[eval_mask]),
+            "max_abs_mass_residual": float(np.nanmax(np.abs(out["mass_residual"]))),
+            "lambda": cal.lam_label(lam) if scenario == "BUDYKO" else np.nan, **x}
+
+
+def budyko_et(P, Ep, x, lam):
+    """Monthly ET of the deterministic BUDYKO run (DA observation ET_B)."""
+    return cal.simulate(P, Ep, cal.make_params(x, lam), "BUDYKO")["E"]
+
+
+def warmup_states(P, Ep, p, scenario):
+    """Initial states identical to calibration.simulate (first 12 months cycled)."""
+    S, G = 0.5 * p.Smax, 0.0
+    for _ in range(cal.WARMUP_CYCLES):
+        w = run_model(P[:12], Ep[:12], p, S, G, scenario)
+        S, G = w["S"][-1], w["G"][-1]
+    return S, G
+
+
+def simulate_basin_da(args) -> dict | None:
+    """args = (basin, x (with Ke), xb (same set without Ke), lam, result_dir, extra, da_cfg dict)."""
+    b, x, xb, lam, result_dir, extra, da = args
+    D = cal._D
+    j = D["col"][b]
+    P, Ep, Qobs = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j]
+    p = cal.make_params(x)                           # Base PHM (forecast model)
+    cfg = EnKFConfig(**da)
+
+    y = budyko_et(P, Ep, xb, lam)                    # observation: ET of the BUDYKO run
+    S0, G0 = warmup_states(P, Ep, p, "BASE")
+    a = run_enkf(P, Ep, p, y, S0, G0, cfg, assimilate=True)
+    o = run_enkf(P, Ep, p, y, S0, G0, cfg, assimilate=False)
+
+    pd.DataFrame({
+        "time": D["idx"], "P": P, "PET": Ep, "ET_obs": y, "ET_obs_sd": a["ET_obs_sd"], "Q_obs": Qobs,
+        "ET_da": a["ET_f"], "ET_da_sd": a["ET_f_sd"], "ET_da_prior": a["ET_prior"], "Qb_da": a["Qb_f"],
+        "Q_da": a["Q_f"], "Q_da_sd": a["Q_f_sd"], "Q_da_p05": a["Q_f_p05"], "Q_da_p95": a["Q_f_p95"],
+        "ET_ol": o["ET_f"], "Q_ol": o["Q_f"], "Q_ol_p05": o["Q_f_p05"], "Q_ol_p95": o["Q_f_p95"],
+        "S_a": a["S_a"], "G_a": a["G_a"], "dS_forecast": a["dS_f"],
+        "increment": a["increment"], "bound_adjust": a["bound_adjust"],
+        "innovation": a["innovation"], "assimilated": a["assimilated"],
+        "mass_residual_forecast": a["mass_residual"],
+    }).to_feather(os.path.join(result_dir, f"results_BUDYKO_DA_{b}.feather"))
+
+    c, v = D["cal"], D["val"]
+    ev = c | v
+    return {"gauge_id": b, "scenario": "BUDYKO_DA", **extra, "lambda": cal.lam_label(lam),
+            "KGE_cal": cal.kge_2012(Qobs[c], a["Q_f"][c]),
+            "KGE_val": cal.kge_2012(Qobs[v], a["Q_f"][v]),
+            "KGE_all": cal.kge_2012(Qobs[ev], a["Q_f"][ev]),
+            "NSE_all": nse(Qobs[ev], a["Q_f"][ev]),
+            "KGE_cal_openloop": cal.kge_2012(Qobs[c], o["Q_f"][c]),
+            "KGE_val_openloop": cal.kge_2012(Qobs[v], o["Q_f"][v]),
+            "KGE_ET_da": cal.kge_2012(y[ev], a["ET_f"][ev]),
+            "KGE_ET_openloop": cal.kge_2012(y[ev], o["ET_f"][ev]),
+            "NRR_ET": nrr(a["ET_f_ens"][ev], y[ev]),
+            "n_assimilated": int(a["assimilated"][ev].sum()),
+            "mean_abs_increment": float(np.nanmean(np.abs(a["increment"][ev]))),
+            "mean_increment": float(np.nanmean(a["increment"][ev])),
+            "max_abs_mass_residual": float(np.nanmax(np.abs(a["mass_residual"]))), **x}
+
+
+# =========================================================
+# DA tuning (da.tune: true) — Moradkhani et al. (2005), Sections 2.2-2.3
+# =========================================================
+def _tune_task(args):
+    b, x, xb, lam, base, combos = args
+    D = cal._D
+    j = D["col"][b]
+    P, Ep = D["P"][:, j], D["Ep"][:, j]
+    p = cal.make_params(x)                           # Base PHM (forecast model)
+    y = budyko_et(P, Ep, xb, lam)                    # observation: ET of the BUDYKO run
+    S0, G0 = warmup_states(P, Ep, p, "BASE")
+    return tune_basin(P, Ep, p, y, S0, G0, base, combos, D["cal"])
+
+
+def run_da_tuning(cfg: dict, d: dict, basin_inputs: list[tuple], result_dir: str) -> None:
     """
-    Load all required feather files.
-
-    Required
-    --------
-    PRCP.feather, PotEvap.feather, ET_sacsma.feather,
-    Q_SACSMA.feather, M.feather, slope.feather
-
-    Optional
-    --------
-    Q_USGS.feather  (used for evaluation; basins without gauge data get NaN)
+    basin_inputs: [(basin, x (with Ke), xb (without Ke), lambda), ...] for the training basins.
+    Grid over da.tune_gammas x da.tune_rhos at nens = da.nens, then a sweep over
+    da.tune_nens at the setting with median NRR closest to 1 (calibration period).
     """
-    PET_df       = load_feather_df("PotEvap.feather", DATA_DIR)
-    Rainf_df     = load_feather_df("Rainf.feather",   DATA_DIR)
-    ET_sacsma_df = load_feather_df("Evap.feather",    DATA_DIR)  # SAC-SMA actual ET
-    Q_sacsma_df  = load_feather_df("Q_SACSMA.feather",DATA_DIR)
-    Q_usgs_df    = load_feather_df("Q_USGS.feather",  DATA_DIR)
-    M_df         = load_feather_df("M.feather",       DATA_DIR)
-    Slp_df       = load_feather_df("slope.feather",   DATA_DIR)
+    da = dict(cfg.get("da", {}))
+    base = EnKFConfig(**{k: v for k, v in da.items() if k in EnKFConfig.__dataclass_fields__})
+    gammas = da.get("tune_gammas", [0.01, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75])
+    rhos = da.get("tune_rhos", [0.05, 0.10, 0.15, 0.20, 0.25])
+    nens_sweep = da.get("tune_nens", [20, 30, 40, 50, 60, 80, 100])
+    os.makedirs(result_dir, exist_ok=True)
+    print(f"DA tuning on {len(basin_inputs)} training basins (calibration period) | "
+          f"forecast: Base PHM ensemble, observation: ET of the separate Budyko run", flush=True)
 
-    # These are strictly required
-    required = {
-        "PotEvap.feather": PET_df,
-        "Rainf.feather":   Rainf_df,
-        "Evap.feather":    ET_sacsma_df,
-        "Q_SACSMA.feather":Q_sacsma_df,
-        "M.feather":       M_df,
-        "slope.feather":   Slp_df,
-    }
-    for name, df in required.items():
-        if df.empty:
-            raise ValueError(f"Required input is empty or missing: {name}")
+    def collect(combos, label):
+        tasks = [(b, x, xb, lam, base, combos) for b, x, xb, lam in basin_inputs]
+        rows = [r for res in run_tasks(tasks, d, cfg, label, fn=_tune_task) for r in res]
+        df = pd.DataFrame(rows, columns=["gamma", "rho", "nens", "NRR"])
+        g = df.groupby(["gamma", "rho", "nens"])["NRR"]
+        return pd.DataFrame({"NRR_median": g.median(), "n_basins": g.count()}).reset_index()
 
-    # Common basin columns across all required files
-    common_cols = sorted(
-        set(PET_df.columns)
-        & set(Rainf_df.columns)
-        & set(ET_sacsma_df.columns)
-        & set(Q_sacsma_df.columns)
-        & set(M_df.columns)
-        & set(Slp_df.columns)
-    )
-    if not common_cols:
-        raise ValueError(
-            "No common basin columns across required inputs. "
-            "Check that all feather files share the same basin ID column names."
-        )
+    grid = collect([(gm, rh, base.nens) for gm in gammas for rh in rhos], "tuning grid")
+    best = grid.iloc[(grid["NRR_median"] - 1.0).abs().argmin()]
+    print(f"\nMedian NRR (nens = {base.nens}); rows gamma, columns rho:")
+    print(grid.pivot(index="gamma", columns="rho", values="NRR_median").round(3).to_string())
+    print(f"Closest to 1: gamma = {best.gamma}, rho = {best.rho}, NRR = {best.NRR_median:.3f}", flush=True)
 
-    # Common time index across all required files
-    common_idx = (
-        PET_df.index
-        .intersection(Rainf_df.index)
-        .intersection(ET_sacsma_df.index)
-        .intersection(Q_sacsma_df.index)
-        .intersection(M_df.index)
-        .intersection(Slp_df.index)
-    )
-    # Q_USGS is optional — intersect only if present
-    if not Q_usgs_df.empty:
-        common_idx = common_idx.intersection(Q_usgs_df.index)
+    sweep = collect([(best.gamma, best.rho, n) for n in nens_sweep], "ensemble size")
+    print("\nEnsemble size at the selected setting:")
+    print(sweep[["nens", "NRR_median"]].round(3).to_string(index=False))
+    # smallest ensemble whose median NRR is within 0.005 of the best (closest to 1)
+    dev = (sweep["NRR_median"] - 1.0).abs()
+    nens_best = int(sweep.loc[dev <= dev.min() + 0.005, "nens"].min())
 
-    if len(common_idx) == 0:
-        raise ValueError(
-            "No overlapping time steps across required inputs. "
-            "Check that all feather files share the same time index."
-        )
+    path = os.path.join(result_dir, "enkf_tuning_nrr.csv")
+    pd.concat([grid.assign(stage="grid"), sweep.assign(stage="ensemble_size")]).to_csv(path, index=False)
+    tuned = {"gamma": float(best.gamma), "rho": float(best.rho), "nens": nens_best,
+             "NRR_median": float(sweep.loc[sweep["nens"] == nens_best, "NRR_median"].iloc[0]),
+             "init_std_frac": base.init_std_frac}
+    with open(os.path.join(result_dir, "da_tuned.json"), "w") as f:
+        json.dump(tuned, f, indent=2)
+    print(f"\nSelected: gamma = {tuned['gamma']}, rho = {tuned['rho']}, nens = {nens_best} "
+          f"(median NRR {tuned['NRR_median']:.3f})")
+    print(f"Saved {path}\nSaved {os.path.join(result_dir, 'da_tuned.json')} (used by the simulation step)",
+          flush=True)
 
-    # Align all frames
-    PET_df       = PET_df.loc[common_idx, common_cols]
-    Rainf_df     = Rainf_df.loc[common_idx, common_cols]
-    ET_sacsma_df = ET_sacsma_df.loc[common_idx, common_cols]
-    Q_sacsma_df  = Q_sacsma_df.loc[common_idx, common_cols]
-    M_df         = M_df.loc[common_idx, common_cols]
-    Slp_df       = Slp_df.loc[common_idx, common_cols]
 
-    if Q_usgs_df.empty:
-        # No gauge data at all — fill with NaN so downstream code is NaN-safe
-        Q_usgs_df = pd.DataFrame(
-            np.nan, index=common_idx, columns=common_cols
-        )
+def run_tasks(tasks: list, d: dict, cfg: dict, desc: str, fn=None) -> list[dict]:
+    par = cfg.get("parallel", {})
+    workers = int(par.get("max_workers", -1))
+    if workers <= 0:                      # Slurm allocation if present, else all cores but one
+        workers = int(os.environ.get("SLURM_CPUS_PER_TASK", max(1, cpu_count() - 1)))
+    cal.init_worker(d)
+    rows, t = [], time.time()
+    if bool(par.get("enabled", True)) and workers > 1:
+        with get_context("spawn").Pool(workers, initializer=cal.init_worker, initargs=(d,)) as pool:
+            for n, r in enumerate(pool.imap_unordered(fn or _safe, tasks), 1):
+                if r is not None:
+                    rows.append(r)
+                if n % 50 == 0 or n == len(tasks):
+                    print(f"  {desc}: {n}/{len(tasks)} ({time.time() - t:.0f} s)", flush=True)
     else:
-        # Keep only basins that also appear in the required files
-        qobs_cols = sorted(set(Q_usgs_df.columns) & set(common_cols))
-        Q_usgs_df = Q_usgs_df.loc[common_idx, qobs_cols]
-
-    print(f"  Loaded {len(common_cols)} basins × {len(common_idx)} time steps.")
-    print(f"  Period: {common_idx[0].date()} → {common_idx[-1].date()}")
-
-    return dict(
-        PET_df       = PET_df,
-        Rainf_df     = Rainf_df,
-        ET_sacsma_df = ET_sacsma_df,
-        Q_sacsma_df  = Q_sacsma_df,
-        Q_usgs_df    = Q_usgs_df,
-        M_df         = M_df,
-        Slp_df       = Slp_df,
-        common_cols  = common_cols,
-        idx          = common_idx,
-    )
-
-
-# =========================================================
-# DETERMINISTIC TWO-STORE MODEL RUN
-# =========================================================
-
-def run_model_deterministic(
-    P: np.ndarray,
-    PET: np.ndarray,
-    params_cal: ModelParams,
-    S_init: float,
-    G_init: float,
-    Gmax_cal: float,
-    ET_series: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Run the two-store model deterministically for a full time series.
-
-    ET_series is passed as ET_override each step.  NaN entries in ET_series
-    cause the model to fall back to its internal stress-based ET calculation.
-
-    Returns
-    -------
-    Q_out, S_out, G_out, dS_out : each shape (L,)
-    """
-    L = len(P)
-    S, G = float(S_init), float(G_init)
-    Q_out  = np.full(L, np.nan)
-    S_out  = np.full(L, np.nan)
-    G_out  = np.full(L, np.nan)
-    dS_out = np.full(L, np.nan)
-
-    for t in range(L):
-        P_t   = float(P[t])         if np.isfinite(P[t])         else 0.0
-        PET_t = float(PET[t])       if np.isfinite(PET[t])       else 0.0
-        ET_t  = float(ET_series[t]) if np.isfinite(ET_series[t]) else None
-
-        S, G, _, Q, _, _, _, dS_t = two_store_model_step(
-            S, G, P_t, PET_t, params_cal, ET_override=ET_t,
-        )
-        G = float(np.clip(G, 0.0, Gmax_cal))
-
-        Q_out[t]  = max(float(Q), 0.0)
-        S_out[t]  = float(S)
-        G_out[t]  = float(G)
-        dS_out[t] = float(dS_t) if np.isfinite(dS_t) else np.nan
-
-    return Q_out, S_out, G_out, dS_out
-
-
-# =========================================================
-# FU–BUDYKO ET  (used for BUDYKO scenario only)
-# =========================================================
-
-def fu_et_from_peff(
-    P_eff: np.ndarray,
-    PET: np.ndarray,
-    omega: np.ndarray,
-) -> np.ndarray:
-    """
-    ET/P_eff = 1 + φ − (1 + φ^ω)^(1/ω),  φ = PET / P_eff.
-    Result clipped to [0, min(P_eff, PET)].
-    """
-    P_eff = np.asarray(P_eff, dtype=float)
-    PET   = np.asarray(PET,   dtype=float)
-    omega = np.asarray(omega,  dtype=float)
-    ET    = np.full_like(P_eff, np.nan)
-
-    ok = (
-        np.isfinite(P_eff) & np.isfinite(PET) & np.isfinite(omega)
-        & (P_eff > 0.0) & (PET >= 0.0) & (omega > 0.0)
-    )
-    if not np.any(ok):
-        return ET
-
-    phi = PET[ok] / P_eff[ok]
-    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        term     = np.power(phi, omega[ok])
-        e_over_p = 1.0 + phi - np.power(1.0 + term, 1.0 / omega[ok])
-    e_over_p = np.where(np.isfinite(e_over_p), e_over_p, np.nan)
-    ET[ok]   = np.clip(
-        P_eff[ok] * e_over_p, 0.0, np.minimum(P_eff[ok], PET[ok])
-    )
-    return ET
-
-
-# =========================================================
-# GLOBAL OMEGA MLR FIT  (needed for BUDYKO scenario)
-# =========================================================
-
-def fit_global_omega_mlr(
-    basins: list[str],
-    idx: pd.DatetimeIndex,
-    PET_df: pd.DataFrame,
-    Rainf_df: pd.DataFrame,
-    ET_sacsma_df: pd.DataFrame,
-    M_df: pd.DataFrame,
-    Slp_df: pd.DataFrame,
-    calibrated_params: dict,
-) -> np.ndarray:
-    """
-    Pool OLS: ω = β₀ + β₁·M + β₂·slope  across all basins.
-
-    omega_true is inverted from the Fu–Budyko equation using
-    ET_sacsma (SAC-SMA ET) as the target actual ET, and P_eff = P - dS
-    from a warm-up two-store run driven by ET_sacsma.
-
-    Returns
-    -------
-    beta : ndarray shape (3,)  [intercept, β_M, β_slope]
-    """
-    rows: list[np.ndarray] = []
-    targets: list[np.ndarray] = []
-
-    for basin_id in basins:
-        if basin_id not in calibrated_params:
-            continue
-
-        p           = calibrated_params[basin_id]
-        PET         = PET_df[basin_id].reindex(idx).to_numpy(dtype=float)
-        P           = Rainf_df[basin_id].reindex(idx).to_numpy(dtype=float)
-        ET_sac      = ET_sacsma_df[basin_id].reindex(idx).to_numpy(dtype=float)
-
-        Smax_cal    = float(p.get("Smax", 50.0))
-        Gmax_factor = float(p.get("Gmax_factor", 4.0))
-        Gmax_cal    = Smax_cal * Gmax_factor
-        S_init      = float(p.get("S_init", 0.5 * Smax_cal))
-        G_init      = float(p.get("G_init", 0.5 * Gmax_cal))
-
-        params_cal = ModelParams(
-            Smax=Smax_cal,
-            Kperc=float(p["Kperc"]), Kb=float(p["Kb"]),
-            Ke=float(p["Ke"]),       Cqq=float(p["Cqq"]),
-            Sfc_frac=0.30, beta_et=2.0,
-        )
-
-        # Warm-up run driven by ET_sacsma to get dS
-        _, _, _, dS_base = run_model_deterministic(
-            P=P, PET=PET, params_cal=params_cal,
-            S_init=S_init, G_init=G_init, Gmax_cal=Gmax_cal,
-            ET_series=ET_sac,
-        )
-
-        # FIX 1: cap P_eff at P
-        P_eff_base = np.clip((P - dS_base).astype(float), 1e-6, P)
-
-        # Use BudykoModelEstimator to invert omega_true from ET_sacsma
-        bud = BudykoModelEstimator(
-            P_df       = pd.DataFrame({basin_id: P},        index=idx),
-            dS_df      = pd.DataFrame({basin_id: dS_base},  index=idx),
-            PotEvap_df = pd.DataFrame({basin_id: PET},      index=idx),
-            M_basin    = M_df[[basin_id]].reindex(idx),
-            Slope_basin= Slp_df[[basin_id]].reindex(idx),
-            calibrated_params = calibrated_params,
-            Ke_df      = None,
-        )
-        omega_true = (
-            bud.compute_omega_true()[basin_id]
-            .reindex(idx).to_numpy(dtype=float)
-        )
-
-        M_series  = M_df[basin_id].reindex(idx).to_numpy(dtype=float)
-        slope_col = Slp_df[basin_id].reindex(idx)
-        slope_val = (
-            float(slope_col.dropna().iloc[0])
-            if slope_col.notna().any() else np.nan
-        )
-        S_series  = np.full_like(M_series, slope_val, dtype=float)
-
-        mask = (
-            np.isfinite(M_series)
-            & np.isfinite(S_series)
-            & np.isfinite(omega_true)
-        )
-        if np.any(mask):
-            rows.append(np.column_stack([
-                np.ones(mask.sum()), M_series[mask], S_series[mask]
-            ]))
-            targets.append(omega_true[mask])
-
-    if not rows:
-        raise ValueError("No valid data to fit global omega MLR.")
-
-    beta, _, _, _ = np.linalg.lstsq(
-        np.vstack(rows), np.concatenate(targets), rcond=None
-    )
-    return beta
-
-
-# =========================================================
-# STATE-ONLY ENKF DA
-# =========================================================
-
-def run_budyko_da(
-    P: np.ndarray,
-    PET: np.ndarray,
-    ET_obs: np.ndarray,        # ET_sacsma — the assimilation observation
-    params_cal: ModelParams,
-    S_init: float,
-    G_init: float,
-    Smax_cal: float,
-    Gmax_cal: float,
-    config: EnKFConfig,
-    basin_id: str,
-    Q_obs: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, dict]:
-    """
-    State-only EnSRF DA loop assimilating ET_sacsma as the observation.
-
-    Cycle per time step
-    -------------------
-    1. Forecast   : propagate [S, G] ensemble through two-store model
-                    with process noise + forcing perturbations
-    2. Analysis ET: deterministic scalar EnSRF update using ET_sacsma
-                    (innovation-capped to prevent ensemble collapse)
-    3. Analysis Q : optional second sequential update using Q_USGS
-    4. Inflation  : multiplicative anomaly inflation
-    5. Re-forecast: zero-perturbation pass from X_a → clean ET_ass, Q_ass
-
-    Fixes applied
-    -------------
-    FIX 2  proc_S_std / proc_G_std treated as fractions of Smax/Gmax.
-           Values < 2.0 are interpreted as fractions; ≥ 2.0 as absolute mm.
-    FIX 3  Innovation cap = max(3σ_prior, 30%|ET_obs|, R_ET_std).
-           The relative floor keeps the window open when ET_sacsma is large.
-    """
-    L    = len(P)
-    nens = int(config.nens)
-    rng  = np.random.default_rng(_stable_seed(basin_id))
-
-    # ---- FIX 2: fractional → absolute process noise --------------
-    proc_S_abs = (
-        float(config.proc_S_std) * Smax_cal
-        if float(config.proc_S_std) < 2.0
-        else float(config.proc_S_std)
-    )
-    proc_G_abs = (
-        float(config.proc_G_std) * Gmax_cal
-        if float(config.proc_G_std) < 2.0
-        else float(config.proc_G_std)
-    )
-
-    basin_cfg = EnKFConfig(
-        nens         = config.nens,
-        inflation    = config.inflation,
-        R_ET_std     = config.R_ET_std,
-        R_Q_std      = config.R_Q_std,
-        R_ET_frac    = config.R_ET_frac,
-        R_Q_frac     = config.R_Q_frac,
-        proc_S_std   = proc_S_abs,
-        proc_G_std   = proc_G_abs,
-        P_std_frac   = config.P_std_frac,
-        PET_std_frac = config.PET_std_frac,
-    )
-
-    # ---- Initial ensemble ----------------------------------------
-    S0_ens = np.clip(
-        S_init + rng.normal(0.0, 0.10 * Smax_cal, nens), 0.0, Smax_cal
-    )
-    G0_ens = np.clip(
-        G_init + rng.normal(0.0, 0.10 * Gmax_cal, nens), 0.0, Gmax_cal
-    )
-    X = np.vstack([S0_ens, G0_ens])   # (2, nens)
-
-    # ---- Output arrays -------------------------------------------
-    S_ens_hist  = np.full((L, nens), np.nan)
-    G_ens_hist  = np.full((L, nens), np.nan)
-    ET_ens_hist = np.full((L, nens), np.nan)
-    Q_ens_hist  = np.full((L, nens), np.nan)
-
-    innov_ET_hist = np.full(L, np.nan)
-    innov_Q_hist  = np.full(L, np.nan)
-    spread_S_hist = np.full(L, np.nan)
-    spread_G_hist = np.full(L, np.nan)
-    spread_Q_hist = np.full(L, np.nan)
-
-    ET_ass_mean = np.full(L, np.nan)
-    Q_ass_mean  = np.full(L, np.nan)
-
-    # Warm-start innovation cap from first ET_sacsma value
-    et0 = float(ET_obs[np.isfinite(ET_obs)][0]) if np.any(np.isfinite(ET_obs)) else 30.0
-    prev_et_mean   = et0
-    prev_et_spread = 0.3 * et0
-
-    for t in range(L):
-        P_t   = float(P[t])   if np.isfinite(P[t])   else 0.0
-        PET_t = float(PET[t]) if np.isfinite(PET[t]) else 0.0
-
-        # ---- Observations ----------------------------------------
-        y_ET_raw = (
-            float(ET_obs[t])
-            if ET_obs is not None and np.isfinite(ET_obs[t])
-            else None
-        )
-        y_Q = (
-            float(Q_obs[t])
-            if Q_obs is not None and np.isfinite(Q_obs[t])
-            else None
-        )
-
-        # ---- FIX 3: innovation outlier rejection -----------------
-        if y_ET_raw is not None:
-            cap = max(
-                3.0 * prev_et_spread,
-                0.30 * abs(y_ET_raw),
-                float(basin_cfg.R_ET_std),
-            )
-            y_ET = float(np.clip(
-                y_ET_raw,
-                prev_et_mean - cap,
-                prev_et_mean + cap,
-            ))
-        else:
-            y_ET = None
-
-        # ---- Forecast + Analysis (ET → Q) + Inflation ------------
-        X_a, ET_ens_f, Q_ens_f, diag = enkf_analysis_step(
-            X            = X,
-            P_t          = P_t,
-            PET_t        = PET_t,
-            params_cal   = params_cal,
-            Smax         = Smax_cal,
-            Gmax         = Gmax_cal,
-            rng          = rng,
-            cfg          = basin_cfg,
-            y_ET         = y_ET,
-            y_Q          = y_Q,
-            ET_override  = None,   # model computes ET from states internally
-        )
-
-        # Update running prior stats for next step's cap
-        prev_et_mean   = float(np.mean(ET_ens_f))
-        prev_et_spread = float(np.std(ET_ens_f, ddof=1))
-
-        # ---- Re-forecast from posterior (zero perturbation) ------
-        _, ET_ens_a, Q_ens_a = enkf_forecast_step_states(
-            X            = X_a,
-            P_t          = P_t,
-            PET_t        = PET_t,
-            params_cal   = params_cal,
-            Smax         = Smax_cal,
-            Gmax         = Gmax_cal,
-            rng          = np.random.default_rng(),
-            proc_S_std   = 0.0,
-            proc_G_std   = 0.0,
-            P_std_frac   = 0.0,
-            PET_std_frac = 0.0,
-            ET_override  = None,
-        )
-
-        # ---- Store -----------------------------------------------
-        ET_ass_mean[t] = float(np.nanmean(ET_ens_a))
-        Q_ass_mean[t]  = float(np.nanmean(Q_ens_a))
-
-        ET_ens_hist[t, :] = ET_ens_a
-        Q_ens_hist[t, :]  = Q_ens_a
-        S_ens_hist[t, :]  = X_a[0, :]
-        G_ens_hist[t, :]  = X_a[1, :]
-
-        innov_ET_hist[t] = diag.innov_ET if diag.innov_ET is not None else np.nan
-        innov_Q_hist[t]  = diag.innov_Q  if diag.innov_Q  is not None else np.nan
-        spread_S_hist[t] = diag.spread_S
-        spread_G_hist[t] = diag.spread_G
-        spread_Q_hist[t] = diag.spread_Q
-
-        X = X_a
-
-    enkf_hist = dict(
-        nens      = nens,
-        S_ens     = S_ens_hist,
-        G_ens     = G_ens_hist,
-        ET_ens    = ET_ens_hist,
-        Q_ens     = Q_ens_hist,
-        innov_ET  = innov_ET_hist,
-        innov_Q   = innov_Q_hist,
-        spread_S  = spread_S_hist,
-        spread_G  = spread_G_hist,
-        spread_Q  = spread_Q_hist,
-    )
-    return ET_ass_mean, Q_ass_mean, enkf_hist
-
-
-# =========================================================
-# ENSEMBLE OUTPUT — SAVE
-# =========================================================
-
-def _save_enkf_ensemble(
-    enkf_hist: dict,
-    idx: pd.DatetimeIndex,
-    basin_id: str,
-    RESULT_DIR: str,
-) -> None:
-    nens = int(enkf_hist["nens"])
-
-    def _summary(arr: np.ndarray, prefix: str) -> dict:
-        return {
-            f"{prefix}_mean": np.nanmean(arr, axis=1),
-            f"{prefix}_std":  np.nanstd(arr,  axis=1),
-            f"{prefix}_p05":  np.nanpercentile(arr,  5, axis=1),
-            f"{prefix}_p25":  np.nanpercentile(arr, 25, axis=1),
-            f"{prefix}_p50":  np.nanpercentile(arr, 50, axis=1),
-            f"{prefix}_p75":  np.nanpercentile(arr, 75, axis=1),
-            f"{prefix}_p95":  np.nanpercentile(arr, 95, axis=1),
-        }
-
-    summary = {
-        "time": idx.values,
-        **_summary(enkf_hist["ET_ens"], "ET_ens"),
-        **_summary(enkf_hist["Q_ens"],  "Q_ens"),
-        **_summary(enkf_hist["S_ens"],  "S_ens"),
-        **_summary(enkf_hist["G_ens"],  "G_ens"),
-        "innov_ET":  enkf_hist["innov_ET"],
-        "innov_Q":   enkf_hist["innov_Q"],
-        "spread_S":  enkf_hist["spread_S"],
-        "spread_G":  enkf_hist["spread_G"],
-        "spread_Q":  enkf_hist["spread_Q"],
-    }
-    member_cols = {
-        **{f"ET_ens_{i+1:03d}": enkf_hist["ET_ens"][:, i] for i in range(nens)},
-        **{f"Q_ens_{i+1:03d}":  enkf_hist["Q_ens"][:, i]  for i in range(nens)},
-    }
-    enkf_df = pd.concat(
-        [pd.DataFrame(summary), pd.DataFrame(member_cols)], axis=1
-    )
-    enkf_df.to_feather(
-        os.path.join(RESULT_DIR, f"enkf_ensemble_BUDYKO_DA_{basin_id}.feather")
-    )
-
-
-# =========================================================
-# PER-BASIN SIMULATION
-# =========================================================
-
-def simulate_basin(
-    basin_id: str,
-    scenario: str,
-    RESULT_DIR: str,
-    da_cfg: dict,
-) -> dict | None:
-
-    common_cols       = _GLOBAL["common_cols"]
-    calibrated_params = _GLOBAL["calibrated_params"]
-    beta              = _GLOBAL["omega_mlr_beta"]
-    M_df              = _GLOBAL["M_df"]
-    Slp_df            = _GLOBAL["Slp_df"]
-    PET_df            = _GLOBAL["PET_df"]
-    Rainf_df          = _GLOBAL["Rainf_df"]
-    ET_sacsma_df      = _GLOBAL["ET_sacsma_df"]
-    Q_sacsma_df       = _GLOBAL["Q_sacsma_df"]
-    Q_usgs_df         = _GLOBAL["Q_usgs_df"]
-    idx               = _GLOBAL["idx"]
-
-    if basin_id not in common_cols or basin_id not in calibrated_params:
+        for n, task in enumerate(tasks, 1):
+            r = (fn or _safe)(task)
+            if r is not None:
+                rows.append(r)
+    return rows
+
+
+def _safe(task):
+    try:
+        return simulate_basin(task)
+    except Exception as exc:  # keep the run going, report the basin
+        logging.error(f"Basin {task[0]} ({task[1]}) failed: {exc}")
         return None
 
-    # ---- Forcings and SAC-SMA outputs ---------------------------
-    PET      = PET_df[basin_id].reindex(idx).to_numpy(dtype=float)
-    P        = Rainf_df[basin_id].reindex(idx).to_numpy(dtype=float)
-    ET_sacsma = ET_sacsma_df[basin_id].reindex(idx).to_numpy(dtype=float)
-    Q_sacsma  = Q_sacsma_df[basin_id].reindex(idx).to_numpy(dtype=float)
 
-    Q_obs = pd.to_numeric(
-        Q_usgs_df.get(basin_id, pd.Series(np.nan, index=idx)).reindex(idx),
-        errors="coerce",
-    ).to_numpy(dtype=float)
+def _safe_da(task):
+    try:
+        return simulate_basin_da(task)
+    except Exception as exc:
+        logging.error(f"Basin {task[0]} (BUDYKO_DA) failed: {exc}")
+        return None
 
-    # # ---- Omega MLR for Budyko scenario ---------------------------
-    # M_series  = M_df[basin_id].reindex(idx).to_numpy(dtype=float)
-    # slope_col = Slp_df[basin_id].reindex(idx)
-    # slope_val = (
-    #     float(slope_col.dropna().iloc[0]) if slope_col.notna().any() else np.nan
-    # )
-    # S_series  = np.full(len(idx), slope_val, dtype=float)
 
-    # omega_mlr_raw    = beta[0] + beta[1] * M_series + beta[2] * S_series
-    # omega_mlr_series = np.clip(
-    #     np.where(np.isfinite(omega_mlr_raw), omega_mlr_raw, np.nan),
-    #     1.01, 50.0,
-    # )
+PERIOD_NAMES = {"KGE_cal": "KGE_2001_2009", "KGE_val": "KGE_2010_2014",
+                "KGE_cal_openloop": "KGE_2001_2009_openloop", "KGE_val_openloop": "KGE_2010_2014_openloop"}
 
-    # ---- Model parameters from calibrated_params.json -----------
-    p           = calibrated_params[basin_id]
-    Smax_cal    = float(p.get("Smax", 50.0))
-    Gmax_factor = float(p.get("Gmax_factor", 4.0))
-    Gmax_cal    = Smax_cal * Gmax_factor
-    S_init      = float(p.get("S_init", 0.5 * Smax_cal))
-    G_init      = float(p.get("G_init", 0.5 * Gmax_cal))
 
-    params_cal = ModelParams(
-        Smax     = Smax_cal,
-        Kperc    = float(p["Kperc"]),
-        Kb       = float(p["Kb"]),
-        Ke       = float(p["Ke"]),
-        Cqq      = float(p["Cqq"]),
-        Sfc_frac = 0.30,
-        beta_et  = 2.0,
-    )
+def label_by_period(df: pd.DataFrame) -> pd.DataFrame:
+    """Rename cal/val columns to periods (for basins that were never calibrated)."""
+    return df.rename(columns=PERIOD_NAMES)
 
-    # ---- dS from BASE run (needed for Budyko P_eff) -------------
-    # Drive the warm-up run with ET_sacsma to get a physically
-    # consistent dS series for computing P_eff = P - dS.
-    _, _, _, dS_tmp = run_model_deterministic(
-        P=P, PET=PET, params_cal=params_cal,
-        S_init=S_init, G_init=G_init, Gmax_cal=Gmax_cal,
-        ET_series=ET_sacsma,
-    )
 
-    # ---- True omega (diagnostic, for BUDYKO scenario) -----------
-    # REPLACE the bud / omega_true / P_eff / ET_B block with this:
-    bud = BudykoModelEstimator(
-        P_df        = pd.DataFrame({basin_id: P},       index=idx),
-        dS_df       = pd.DataFrame({basin_id: dS_tmp},  index=idx),
-        PotEvap_df  = pd.DataFrame({basin_id: PET},     index=idx),
-        M_basin     = M_df[[basin_id]].reindex(idx),
-        Slope_basin = Slp_df[[basin_id]].reindex(idx),
-        calibrated_params = calibrated_params,
-        Ke_df       = None,
-    )
-    omega_true_series = bud.compute_omega_true()[basin_id].to_numpy(dtype=float)
-    omega_mlr_series  = bud.fit_and_compute_omega_mlr()[basin_id].to_numpy(dtype=float)
-    ET_B              = bud.estimate_budyko_et()[basin_id].to_numpy(dtype=float)
-    # FIX 1 already applied inside BudykoModelEstimator._compute_peff — no need to redo it here
-
-    enkf_hist: dict | None = None
-
-    # =============================================================
-    # BASE — two-store driven by ET_sacsma
-    # =============================================================
-    if scenario == "BASE":
-        Q_base, S_base, G_base, dS_base = run_model_deterministic(
-            P=P, PET=PET, params_cal=params_cal,
-            S_init=S_init, G_init=G_init, Gmax_cal=Gmax_cal,
-            ET_series=ET_sacsma,        # SAC-SMA ET as forcing
-        )
-        results = pd.DataFrame({
-            "time":        idx,
-            "P":           P,
-            "PET":         PET,
-            "ET_ke":   ET_sacsma,
-            "Q_sacsma":    Q_sacsma,
-            "omega_true":  omega_true_series,
-            "omega_MLR":   omega_mlr_series,
-            "dS_base":     dS_base,
-            "Q_obs":       Q_obs,
-            "Q_base":      Q_base,
-            "S_base":      S_base,
-            "G_base":      G_base,
-        }).set_index("time")
-        qsim_name = "Q_base"
-
-    # =============================================================
-    # BUDYKO — two-store driven by ET_B (Fu–Budyko)
-    # =============================================================
-    elif scenario == "BUDYKO":
-        Q_budyko, S_budyko, G_budyko, dS_budyko = run_model_deterministic(
-            P=P, PET=PET, params_cal=params_cal,
-            S_init=S_init, G_init=G_init, Gmax_cal=Gmax_cal,
-            ET_series=ET_B,             # Budyko ET as forcing
-        )
-        results = pd.DataFrame({
-            "time":        idx,
-            "P":           P,
-            "PET":         PET,
-            "ET_ke":   ET_sacsma,
-            "ET_B":        ET_B,
-            "Q_sacsma":    Q_sacsma,
-            "omega_true":  omega_true_series,
-            "omega_MLR":   omega_mlr_series,
-            "dS_budyko":   dS_budyko,
-            "Q_obs":       Q_obs,
-            "Q_budyko":    Q_budyko,
-            "S_budyko":    S_budyko,
-            "G_budyko":    G_budyko,
-        }).set_index("time")
-        qsim_name = "Q_budyko"
-
-    # =============================================================
-    # BUDYKO_DA — assimilate ET_sacsma into [S, G]
-    # =============================================================
-    elif scenario == "BUDYKO_DA":
-        config = EnKFConfig(**da_cfg)
-
-        ET_ass_mean, Q_ass_mean, enkf_hist = run_budyko_da(
-            P          = P,
-            PET        = PET,
-            ET_obs     = ET_sacsma,     # ET_sacsma is the assimilation observation
-            params_cal = params_cal,
-            S_init     = S_init,
-            G_init     = G_init,
-            Smax_cal   = Smax_cal,
-            Gmax_cal   = Gmax_cal,
-            config     = config,
-            basin_id   = basin_id,
-            Q_obs      = Q_obs,         # NaN-safe; skipped if all NaN
-        )
-
-        S_ass  = np.nanmean(enkf_hist["S_ens"], axis=1)
-        G_ass  = np.nanmean(enkf_hist["G_ens"], axis=1)
-        dS_ass = np.concatenate([[np.nan], np.diff(S_ass + G_ass)])
-
-        results = pd.DataFrame({
-            "time":        idx,
-            "P":           P,
-            "PET":         PET,
-            "ET_ke":       ET_sacsma,   # observation that was assimilated
-            "ET_B":        ET_B,        # Budyko ET (diagnostic)
-            "ET_ass":      ET_ass_mean, # posterior ET from re-forecast
-            "Q_sacsma":    Q_sacsma,    # SAC-SMA reference
-            "omega_true":  omega_true_series,
-            "omega_MLR":   omega_mlr_series,
-            "dS_ass":      dS_ass,
-            "Q_obs":       Q_obs,
-            "Q_ass":       Q_ass_mean,
-            "S_ass":       S_ass,
-            "G_ass":       G_ass,
-        }).set_index("time")
-
-        _save_enkf_ensemble(enkf_hist, idx, basin_id, RESULT_DIR)
-        qsim_name = "Q_ass"
-
+def summarize(df: pd.DataFrame, label: str) -> None:
+    if "KGE_2001_2009" in df:
+        c1, c2, l1, l2 = "KGE_2001_2009", "KGE_2010_2014", "2001-2009", "2010-2014"
     else:
-        raise ValueError(f"Unknown scenario: {scenario!r}")
+        c1, c2, l1, l2 = "KGE_cal", "KGE_val", "cal", "val"
+    print(f"  {label}: n = {len(df)} | median KGE {l1} {df[c1].median():.3f}, "
+          f"{l2} {df[c2].median():.3f} | KGE {l2} >= 0.5: {(df[c2] >= 0.5).mean():.3f} | "
+          f"max |mass residual| {df['max_abs_mass_residual'].max():.2e} mm", flush=True)
+    if "NRR_ET" in df:
+        print(f"  {label}: open loop median KGE {l1} {df[c1 + '_openloop'].median():.3f}, "
+              f"{l2} {df[c2 + '_openloop'].median():.3f} | median NRR(ET) {df['NRR_ET'].median():.3f} | "
+              f"median |G-S2 transfer| {df['mean_abs_increment'].median():.2f} mm/month", flush=True)
 
-    # ---- Save main results feather -------------------------------
-    results.reset_index().to_feather(
-        os.path.join(RESULT_DIR, f"results_{scenario}_{basin_id}.feather")
-    )
 
-    # ---- Metrics against Q_USGS ----------------------------------
-    qobs = results["Q_obs"].to_numpy(dtype=float)
-    qsim = results[qsim_name].to_numpy(dtype=float)
+def apply_tuned_da(cfg: dict, base_result_dir: str) -> None:
+    """If da.use_tuned is true and DA_TUNING/da_tuned.json exists, use its gamma, rho, nens."""
+    da = cfg.setdefault("da", {})
+    path = os.path.join(base_result_dir, "DA_TUNING", "da_tuned.json")
+    if da.get("use_tuned", True) and os.path.exists(path):
+        with open(path) as f:
+            t = json.load(f)
+        da.update({k: t[k] for k in ("gamma", "rho", "nens") if k in t})
+        print(f"DA settings from {path}: gamma = {da['gamma']}, rho = {da['rho']}, nens = {da['nens']}",
+              flush=True)
+    elif da.get("enabled", True):
+        print(f"DA settings from config.yaml: gamma = {da.get('gamma')}, rho = {da.get('rho')}, "
+              f"nens = {da.get('nens')}", flush=True)
 
-    return {
-        "gauge_id": basin_id,
-        "scenario": scenario,
-        "KGE": float(calculate_kge(qobs, qsim)),
-        "NSE": float(calculate_nse(qobs, qsim)),
-    }
+
+def training_basins(cfg: dict) -> list[str]:
+    s = load_json(resolve_path(cfg["paths"].get("basin_split_file", "SCE_global_params/basin_split.json")))
+    return sorted(b.zfill(8) for b in s["train_basins"])
+
+
+def da_settings(cfg: dict) -> dict | None:
+    """EnKFConfig fields from config.yaml (da block); None if DA is disabled."""
+    da = dict(cfg.get("da", {}))
+    if not da.pop("enabled", True):
+        print("  BUDYKO_DA skipped: da.enabled is false.", flush=True)
+        return None
+    fields = EnKFConfig.__dataclass_fields__
+    return {k: v for k, v in da.items() if k in fields}
 
 
 # =========================================================
-# MAIN ENTRY POINT
+# Main entry point (called by run_budyko_da_model.py)
 # =========================================================
-
 def run_simulations_from_config(cfg: dict) -> None:
+    paths = cfg["paths"]
+    base_result_dir = resolve_path(paths["result_dir"])
+    d = cal.load_inputs()
 
-    scenario         = normalize_scenario_key(cfg["scenario"])
-    scenarios_to_run = (
-        ["BASE", "BUDYKO", "BUDYKO_DA"] if scenario == "ALL" else [scenario]
-    )
+    subset = cfg.get("basins", {}).get("subset")
+    basins = [b for b in (subset or d["basins"]) if b in d["col"]]
 
-    paths           = cfg["paths"]
-    DATA_DIR        = os.path.join(PROJECT_ROOT, paths["data_dir"])
-    BASE_RESULT_DIR = os.path.join(PROJECT_ROOT, paths["result_dir"])
-    os.makedirs(BASE_RESULT_DIR, exist_ok=True)
+    # one parameter set per basin from channel 1, used by all scenarios; lambda fixed per basin
+    pb = {k.zfill(8): v for k, v in load_json(resolve_path(paths["calibrated_params"])).items()}
+    pu = pb
+    print("PHM parameters: channel 1 (SAC-SMA ET given), one set for all scenarios", flush=True)
+    lam_b = cal.load_lambda(resolve_path(paths["lambda_file"]))
+    print("lambda: " + ("seasonal (DJF, MAM, JJA, SON)" if any(np.ndim(v) for v in lam_b.values())
+                        else "one value per basin") + f" from {paths['lambda_file']}", flush=True)
 
-    with open(os.path.join(PROJECT_ROOT, paths["calibrated_params"])) as f:
-        calibrated_params = json.load(f)
+    def xs(p: dict, b: str, et: str) -> dict:
+        return {k: float(p[b][k]) for k in cal.PARAMS[et]}
 
-    # Strip "enabled" — config-level flag, not an EnKFConfig field
-    da_cfg = {k: v for k, v in cfg.get("da", {}).items() if k != "enabled"}
+    def ok_base(b: str) -> bool:
+        return b in d["col"] and b in pb
 
-    basin_subset = cfg.get("basins", {}).get("subset", None)
-    inputs       = load_all_inputs(DATA_DIR)
+    def ok_bud(b: str) -> bool:
+        return b in d["col"] and b in pu and b in lam_b and cal.lam_ok(lam_b[b])
 
-    basins = (
-        list(basin_subset) if basin_subset is not None
-        else list(inputs["Q_sacsma_df"].columns)
-    )
-    common_cols = inputs["common_cols"]
-    basins = [b for b in basins if b in common_cols and b in calibrated_params]
+    if cfg.get("da", {}).get("tune", False):
+        inputs = [(b, xs(pb, b, "BASE"), xs(pu, b, "BUDYKO"), lam_b[b])
+                  for b in training_basins(cfg) if ok_base(b) and ok_bud(b)]
+        run_da_tuning(cfg, d, inputs, os.path.join(base_result_dir, "DA_TUNING"))
+        return
+    apply_tuned_da(cfg, base_result_dir)
 
-    if not basins:
-        raise ValueError(
-            "No basins remain after filtering by common_cols and calibrated_params. "
-            "Check that basin IDs in calibrated_params.json match feather column names."
-        )
+    for sc in scenarios_from_cfg(cfg):
+        print(f"\nScenario {sc}", flush=True)
+        da = da_settings(cfg) if sc == "BUDYKO_DA" else None
+        if sc == "BUDYKO_DA" and da is None:
+            continue
+        result_dir = os.path.join(base_result_dir, scenario_folder_name(sc))
+        os.makedirs(result_dir, exist_ok=True)
 
-    idx  = inputs["idx"]
-
-    print(f"\nFitting global omega MLR across {len(basins)} basins ...")
-    beta = fit_global_omega_mlr(
-        basins       = basins,
-        idx          = idx,
-        PET_df       = inputs["PET_df"],
-        Rainf_df     = inputs["Rainf_df"],
-        ET_sacsma_df = inputs["ET_sacsma_df"],
-        M_df         = inputs["M_df"],
-        Slp_df       = inputs["Slp_df"],
-        calibrated_params = calibrated_params,
-    )
-    print(f"  beta = {beta}")
-
-    global_payload = {
-        **inputs,
-        "calibrated_params": calibrated_params
-        # "omega_mlr_beta":    None,
-    }
-    _init_worker(global_payload)
-
-    par_cfg     = cfg.get("parallel", {})
-    par_enabled = bool(par_cfg.get("enabled", True))
-    max_workers = int(par_cfg.get("max_workers", -1))
-    if max_workers <= 0:
-        max_workers = max(1, cpu_count() - 1)
-
-    for sc in scenarios_to_run:
-        RESULT_DIR = os.path.join(BASE_RESULT_DIR, scenario_folder_name(sc))
-        os.makedirs(RESULT_DIR, exist_ok=True)
-        all_metrics: list[dict] = []
-
-        if par_enabled:
-            with ProcessPoolExecutor(
-                max_workers=max_workers,
-                initializer=_init_worker,
-                initargs=(global_payload,),
-            ) as executor:
-                futures = {
-                    executor.submit(simulate_basin, b, sc, RESULT_DIR, da_cfg): b
-                    for b in basins
-                }
-                for future in tqdm(
-                    as_completed(futures),
-                    total=len(futures),
-                    desc=f"Running scenario={sc}",
-                ):
-                    try:
-                        out = future.result()
-                        if out is not None:
-                            all_metrics.append(out)
-                    except Exception as exc:
-                        logging.error(
-                            f"Basin {futures[future]!r} failed: {exc}",
-                            exc_info=True,
-                        )
+        if da is not None:
+            tasks = [(b, xs(pb, b, "BASE"), xs(pu, b, "BUDYKO"), lam_b[b], result_dir, {}, da)
+                     for b in basins if ok_base(b) and ok_bud(b)]
+        elif sc == "BUDYKO":
+            tasks = [(b, sc, xs(pu, b, "BUDYKO"), lam_b[b], result_dir, {}) for b in basins if ok_bud(b)]
         else:
-            for b in tqdm(basins, desc=f"Running scenario={sc}"):
-                try:
-                    out = simulate_basin(b, sc, RESULT_DIR, da_cfg)
-                    if out is not None:
-                        all_metrics.append(out)
-                except Exception as exc:
-                    logging.error(f"Basin {b!r} failed: {exc}", exc_info=True)
+            tasks = [(b, sc, xs(pb, b, "BASE"), np.nan, result_dir, {}) for b in basins if ok_base(b)]
 
-        pd.DataFrame(all_metrics).to_csv(
-            os.path.join(RESULT_DIR, f"metrics_{sc}.csv"), index=False,
-        )
-        print(f"\n✅  scenario={sc} complete — results in {RESULT_DIR}")
+        rows = run_tasks(tasks, d, cfg, sc, fn=_safe_da if da is not None else None)
+        df = pd.DataFrame(rows).sort_values("gauge_id")
+        df.to_csv(os.path.join(result_dir, f"metrics_{sc}.csv"), index=False)
+        summarize(df, sc)
+        print(f"  results in {result_dir}", flush=True)
+
+
+
+
+
+
+
+
+
+
+
+# """
+# run_simulation.py — basin-level simulation engine (param_mode CALIBRATED,
+# "Simulation_with_BASIN_CALIB_PARAMS"), called by run_budyko_da_model.py.
+
+# Parameters per basin from channel 1 (calibration.py: PHM with SAC-SMA ET given,
+# calibrated against SAC-SMA MOD_RUN; Ke from the same run): one set used unchanged by all
+# scenarios (channel 2). lambda per basin from scripts/calibrate_hi_lambda.py
+# (paths.lambda_file), held fixed.
+
+# Scenarios (channel 2: the same PHM, ET from each formulation, parameters fixed)
+#     BASE       ET = Ke * PET * min(1, S / Smax)
+#     BUDYKO     Horton Index ET (Abeshu & Li, 2021, Eq. 13) with the fixed lambda and the
+#                PHM's own Qb
+#     BUDYKO_DA  state EnKF (Moradkhani et al., 2005, Section 2; src/enkf.py; manuscript
+#                Eqs. 4-12): the Base PHM ensemble is the forecast (ET_ke); the observation
+#                ET_B is the monthly ET of the BUDYKO run
+
+# Evaluation      KGE against USGS streamflow (Q_USGS)
+# Inputs/model    shared with scripts/calibration.py (same data, warm-up, periods, KGE).
+
+# Outputs (<result_dir>/<SCENARIO folder>/)
+#     results_<SCENARIO>_<basin>.feather   monthly P, PET, ET, Q_obs, Q_sim, Qs (quickflow Qq), Qb,
+#                                           Perc, S, G, dS, mass_residual
+#     metrics_<SCENARIO>.csv               KGE_cal (2001-2009), KGE_val (2010-2014),
+#                                           KGE_all and NSE_all (2001-2014), max |mass residual|
+#   BUDYKO_DA additionally: forecast (prior) ensemble mean/sd/percentiles of Q and ET,
+#   open-loop (Base ensemble without updates) Q and ET, ET_obs (ET_B) and its error sd,
+#   end-of-month S and G, the G-S2 water transfer of the update (increment), innovations;
+#   metrics for the DA forecast and the
+#   open loop, NRR of the ET ensemble.
+# """
+
+# from __future__ import annotations
+
+# import json
+# import logging
+# import os
+# import sys
+# import time
+# from multiprocessing import cpu_count, get_context
+
+# import numpy as np
+# import pandas as pd
+
+# PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+# SCRIPT_DIR = os.path.join(PROJECT_ROOT, "scripts")
+# for p in (PROJECT_ROOT, SCRIPT_DIR):
+#     if p not in sys.path:
+#         sys.path.insert(0, p)
+
+# import calibration as cal  # noqa: E402  (shared data loading, warm-up, periods, KGE)
+# from src.enkf import EnKFConfig, nrr, run_enkf, tune_basin  # noqa: E402
+# from src.model import run_model  # noqa: E402
+
+
+# # =========================================================
+# # Scenario helpers (unchanged interface)
+# # =========================================================
+# def scenario_folder_name(scenario: str) -> str:
+#     s = str(scenario).strip().upper()
+#     return {"BASE": "BASE_MODEL", "BUDYKO": "BUDYKO_MODEL", "BUDYKO_DA": "BUDYKO_DA"}.get(s, f"{s}_SCENARIO")
+
+
+# def normalize_scenario_key(s: str) -> str:
+#     s = str(s).strip().upper()
+#     mapping = {
+#         "ALL": "ALL", "BASE": "BASE", "BASE_MODEL": "BASE", "BASE-MODEL": "BASE",
+#         "BUDYKO": "BUDYKO", "BUDYKO_MODEL": "BUDYKO", "BUDYKO-MODEL": "BUDYKO",
+#         "BUDYKO_DA": "BUDYKO_DA", "BUDYKO_DA_MODEL": "BUDYKO_DA", "BUDYKO+DA": "BUDYKO_DA",
+#         "DA": "BUDYKO_DA", "ENKF": "BUDYKO_DA", "ASSIMILATION": "BUDYKO_DA",
+#     }
+#     if s not in mapping:
+#         raise ValueError(f"Unknown scenario: {s!r}")
+#     return mapping[s]
+
+
+# def scenarios_from_cfg(cfg: dict) -> list[str]:
+#     s = normalize_scenario_key(cfg["scenario"])
+#     return ["BASE", "BUDYKO", "BUDYKO_DA"] if s == "ALL" else [s]
+
+
+# def resolve_path(template: str, scenario: str | None = None) -> str:
+#     path = template.format(scenario=scenario) if scenario else template
+#     return path if os.path.isabs(path) else os.path.join(PROJECT_ROOT, path)
+
+
+# def load_json(path: str) -> dict:
+#     if not os.path.exists(path):
+#         raise FileNotFoundError(f"Not found: {path}\nRun the corresponding calibration first.")
+#     with open(path) as f:
+#         return json.load(f)
+
+
+# # =========================================================
+# # One basin, one scenario (shared with the global engine)
+# # =========================================================
+# def nse(obs: np.ndarray, sim: np.ndarray) -> float:
+#     m = np.isfinite(obs) & np.isfinite(sim)
+#     o, s = obs[m], sim[m]
+#     if o.size < cal.MIN_VALID_MONTHS or o.var() == 0:
+#         return np.nan
+#     return 1.0 - np.sum((o - s) ** 2) / np.sum((o - o.mean()) ** 2)
+
+
+# def simulate_basin(args) -> dict | None:
+#     """args = (basin, scenario, x (param dict), lam, result_dir, extra metric fields)."""
+#     b, scenario, x, lam, result_dir, extra = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qobs = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j]
+
+#     out = cal.simulate(P, Ep, cal.make_params(x, lam), scenario)
+#     tag = scenario.lower()
+#     df = pd.DataFrame({
+#         "time": D["idx"], "P": P, "PET": Ep,
+#         f"ET_{tag}": out["E"], "Q_obs": Qobs, f"Q_{tag}": out["Q"],
+#         "Qs": out["Qs"], "Qb": out["Qb"], "Perc": out["Perc"],
+#         "S": out["S"], "G": out["G"], "dS": out["dS"], "mass_residual": out["mass_residual"],
+#     })
+#     df.to_feather(os.path.join(result_dir, f"results_{scenario}_{b}.feather"))
+
+#     q = out["Q"]
+#     eval_mask = D["cal"] | D["val"]
+#     return {"gauge_id": b, "scenario": scenario, **extra,
+#             "KGE_cal": cal.kge_2012(Qobs[D["cal"]], q[D["cal"]]),
+#             "KGE_val": cal.kge_2012(Qobs[D["val"]], q[D["val"]]),
+#             "KGE_all": cal.kge_2012(Qobs[eval_mask], q[eval_mask]),
+#             "NSE_all": nse(Qobs[eval_mask], q[eval_mask]),
+#             "max_abs_mass_residual": float(np.nanmax(np.abs(out["mass_residual"]))),
+#             "lambda": lam if scenario == "BUDYKO" else np.nan, **x}
+
+
+# def budyko_et(P, Ep, x, lam):
+#     """Monthly ET of the deterministic BUDYKO run (DA observation ET_B)."""
+#     return cal.simulate(P, Ep, cal.make_params(x, lam), "BUDYKO")["E"]
+
+
+# def warmup_states(P, Ep, p, scenario):
+#     """Initial states identical to calibration.simulate (first 12 months cycled)."""
+#     S, G = 0.5 * p.Smax, 0.0
+#     for _ in range(cal.WARMUP_CYCLES):
+#         w = run_model(P[:12], Ep[:12], p, S, G, scenario)
+#         S, G = w["S"][-1], w["G"][-1]
+#     return S, G
+
+
+# def simulate_basin_da(args) -> dict | None:
+#     """args = (basin, x (with Ke), xb (same set without Ke), lam, result_dir, extra, da_cfg dict)."""
+#     b, x, xb, lam, result_dir, extra, da = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qobs = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j]
+#     p = cal.make_params(x)                           # Base PHM (forecast model)
+#     cfg = EnKFConfig(**da)
+
+#     y = budyko_et(P, Ep, xb, lam)                    # observation: ET of the BUDYKO run
+#     S0, G0 = warmup_states(P, Ep, p, "BASE")
+#     a = run_enkf(P, Ep, p, y, S0, G0, cfg, assimilate=True)
+#     o = run_enkf(P, Ep, p, y, S0, G0, cfg, assimilate=False)
+
+#     pd.DataFrame({
+#         "time": D["idx"], "P": P, "PET": Ep, "ET_obs": y, "ET_obs_sd": a["ET_obs_sd"], "Q_obs": Qobs,
+#         "ET_da": a["ET_f"], "ET_da_sd": a["ET_f_sd"], "ET_da_prior": a["ET_prior"], "Qb_da": a["Qb_f"],
+#         "Q_da": a["Q_f"], "Q_da_sd": a["Q_f_sd"], "Q_da_p05": a["Q_f_p05"], "Q_da_p95": a["Q_f_p95"],
+#         "ET_ol": o["ET_f"], "Q_ol": o["Q_f"], "Q_ol_p05": o["Q_f_p05"], "Q_ol_p95": o["Q_f_p95"],
+#         "S_a": a["S_a"], "G_a": a["G_a"], "dS_forecast": a["dS_f"],
+#         "increment": a["increment"], "bound_adjust": a["bound_adjust"],
+#         "innovation": a["innovation"], "assimilated": a["assimilated"],
+#         "mass_residual_forecast": a["mass_residual"],
+#     }).to_feather(os.path.join(result_dir, f"results_BUDYKO_DA_{b}.feather"))
+
+#     c, v = D["cal"], D["val"]
+#     ev = c | v
+#     return {"gauge_id": b, "scenario": "BUDYKO_DA", **extra, "lambda": lam,
+#             "KGE_cal": cal.kge_2012(Qobs[c], a["Q_f"][c]),
+#             "KGE_val": cal.kge_2012(Qobs[v], a["Q_f"][v]),
+#             "KGE_all": cal.kge_2012(Qobs[ev], a["Q_f"][ev]),
+#             "NSE_all": nse(Qobs[ev], a["Q_f"][ev]),
+#             "KGE_cal_openloop": cal.kge_2012(Qobs[c], o["Q_f"][c]),
+#             "KGE_val_openloop": cal.kge_2012(Qobs[v], o["Q_f"][v]),
+#             "KGE_ET_da": cal.kge_2012(y[ev], a["ET_f"][ev]),
+#             "KGE_ET_openloop": cal.kge_2012(y[ev], o["ET_f"][ev]),
+#             "NRR_ET": nrr(a["ET_f_ens"][ev], y[ev]),
+#             "n_assimilated": int(a["assimilated"][ev].sum()),
+#             "mean_abs_increment": float(np.nanmean(np.abs(a["increment"][ev]))),
+#             "mean_increment": float(np.nanmean(a["increment"][ev])),
+#             "max_abs_mass_residual": float(np.nanmax(np.abs(a["mass_residual"]))), **x}
+
+
+# # =========================================================
+# # DA tuning (da.tune: true) — Moradkhani et al. (2005), Sections 2.2-2.3
+# # =========================================================
+# def _tune_task(args):
+#     b, x, xb, lam, base, combos = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep = D["P"][:, j], D["Ep"][:, j]
+#     p = cal.make_params(x)                           # Base PHM (forecast model)
+#     y = budyko_et(P, Ep, xb, lam)                    # observation: ET of the BUDYKO run
+#     S0, G0 = warmup_states(P, Ep, p, "BASE")
+#     return tune_basin(P, Ep, p, y, S0, G0, base, combos, D["cal"])
+
+
+# def run_da_tuning(cfg: dict, d: dict, basin_inputs: list[tuple], result_dir: str) -> None:
+#     """
+#     basin_inputs: [(basin, x (with Ke), xb (without Ke), lambda), ...] for the training basins.
+#     Grid over da.tune_gammas x da.tune_rhos at nens = da.nens, then a sweep over
+#     da.tune_nens at the setting with median NRR closest to 1 (calibration period).
+#     """
+#     da = dict(cfg.get("da", {}))
+#     base = EnKFConfig(**{k: v for k, v in da.items() if k in EnKFConfig.__dataclass_fields__})
+#     gammas = da.get("tune_gammas", [0.01, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75])
+#     rhos = da.get("tune_rhos", [0.05, 0.10, 0.15, 0.20, 0.25])
+#     nens_sweep = da.get("tune_nens", [20, 30, 40, 50, 60, 80, 100])
+#     os.makedirs(result_dir, exist_ok=True)
+#     print(f"DA tuning on {len(basin_inputs)} training basins (calibration period) | "
+#           f"forecast: Base PHM ensemble, observation: ET of the separate Budyko run", flush=True)
+
+#     def collect(combos, label):
+#         tasks = [(b, x, xb, lam, base, combos) for b, x, xb, lam in basin_inputs]
+#         rows = [r for res in run_tasks(tasks, d, cfg, label, fn=_tune_task) for r in res]
+#         df = pd.DataFrame(rows, columns=["gamma", "rho", "nens", "NRR"])
+#         g = df.groupby(["gamma", "rho", "nens"])["NRR"]
+#         return pd.DataFrame({"NRR_median": g.median(), "n_basins": g.count()}).reset_index()
+
+#     grid = collect([(gm, rh, base.nens) for gm in gammas for rh in rhos], "tuning grid")
+#     best = grid.iloc[(grid["NRR_median"] - 1.0).abs().argmin()]
+#     print(f"\nMedian NRR (nens = {base.nens}); rows gamma, columns rho:")
+#     print(grid.pivot(index="gamma", columns="rho", values="NRR_median").round(3).to_string())
+#     print(f"Closest to 1: gamma = {best.gamma}, rho = {best.rho}, NRR = {best.NRR_median:.3f}", flush=True)
+
+#     sweep = collect([(best.gamma, best.rho, n) for n in nens_sweep], "ensemble size")
+#     print("\nEnsemble size at the selected setting:")
+#     print(sweep[["nens", "NRR_median"]].round(3).to_string(index=False))
+#     # smallest ensemble whose median NRR is within 0.005 of the best (closest to 1)
+#     dev = (sweep["NRR_median"] - 1.0).abs()
+#     nens_best = int(sweep.loc[dev <= dev.min() + 0.005, "nens"].min())
+
+#     path = os.path.join(result_dir, "enkf_tuning_nrr.csv")
+#     pd.concat([grid.assign(stage="grid"), sweep.assign(stage="ensemble_size")]).to_csv(path, index=False)
+#     tuned = {"gamma": float(best.gamma), "rho": float(best.rho), "nens": nens_best,
+#              "NRR_median": float(sweep.loc[sweep["nens"] == nens_best, "NRR_median"].iloc[0]),
+#              "init_std_frac": base.init_std_frac}
+#     with open(os.path.join(result_dir, "da_tuned.json"), "w") as f:
+#         json.dump(tuned, f, indent=2)
+#     print(f"\nSelected: gamma = {tuned['gamma']}, rho = {tuned['rho']}, nens = {nens_best} "
+#           f"(median NRR {tuned['NRR_median']:.3f})")
+#     print(f"Saved {path}\nSaved {os.path.join(result_dir, 'da_tuned.json')} (used by the simulation step)",
+#           flush=True)
+
+
+# def run_tasks(tasks: list, d: dict, cfg: dict, desc: str, fn=None) -> list[dict]:
+#     par = cfg.get("parallel", {})
+#     workers = int(par.get("max_workers", -1))
+#     if workers <= 0:                      # Slurm allocation if present, else all cores but one
+#         workers = int(os.environ.get("SLURM_CPUS_PER_TASK", max(1, cpu_count() - 1)))
+#     cal.init_worker(d)
+#     rows, t = [], time.time()
+#     if bool(par.get("enabled", True)) and workers > 1:
+#         with get_context("spawn").Pool(workers, initializer=cal.init_worker, initargs=(d,)) as pool:
+#             for n, r in enumerate(pool.imap_unordered(fn or _safe, tasks), 1):
+#                 if r is not None:
+#                     rows.append(r)
+#                 if n % 50 == 0 or n == len(tasks):
+#                     print(f"  {desc}: {n}/{len(tasks)} ({time.time() - t:.0f} s)", flush=True)
+#     else:
+#         for n, task in enumerate(tasks, 1):
+#             r = (fn or _safe)(task)
+#             if r is not None:
+#                 rows.append(r)
+#     return rows
+
+
+# def _safe(task):
+#     try:
+#         return simulate_basin(task)
+#     except Exception as exc:  # keep the run going, report the basin
+#         logging.error(f"Basin {task[0]} ({task[1]}) failed: {exc}")
+#         return None
+
+
+# def _safe_da(task):
+#     try:
+#         return simulate_basin_da(task)
+#     except Exception as exc:
+#         logging.error(f"Basin {task[0]} (BUDYKO_DA) failed: {exc}")
+#         return None
+
+
+# PERIOD_NAMES = {"KGE_cal": "KGE_2001_2009", "KGE_val": "KGE_2010_2014",
+#                 "KGE_cal_openloop": "KGE_2001_2009_openloop", "KGE_val_openloop": "KGE_2010_2014_openloop"}
+
+
+# def label_by_period(df: pd.DataFrame) -> pd.DataFrame:
+#     """Rename cal/val columns to periods (for basins that were never calibrated)."""
+#     return df.rename(columns=PERIOD_NAMES)
+
+
+# def summarize(df: pd.DataFrame, label: str) -> None:
+#     if "KGE_2001_2009" in df:
+#         c1, c2, l1, l2 = "KGE_2001_2009", "KGE_2010_2014", "2001-2009", "2010-2014"
+#     else:
+#         c1, c2, l1, l2 = "KGE_cal", "KGE_val", "cal", "val"
+#     print(f"  {label}: n = {len(df)} | median KGE {l1} {df[c1].median():.3f}, "
+#           f"{l2} {df[c2].median():.3f} | KGE {l2} >= 0.5: {(df[c2] >= 0.5).mean():.3f} | "
+#           f"max |mass residual| {df['max_abs_mass_residual'].max():.2e} mm", flush=True)
+#     if "NRR_ET" in df:
+#         print(f"  {label}: open loop median KGE {l1} {df[c1 + '_openloop'].median():.3f}, "
+#               f"{l2} {df[c2 + '_openloop'].median():.3f} | median NRR(ET) {df['NRR_ET'].median():.3f} | "
+#               f"median |G-S2 transfer| {df['mean_abs_increment'].median():.2f} mm/month", flush=True)
+
+
+# def apply_tuned_da(cfg: dict, base_result_dir: str) -> None:
+#     """If da.use_tuned is true and DA_TUNING/da_tuned.json exists, use its gamma, rho, nens."""
+#     da = cfg.setdefault("da", {})
+#     path = os.path.join(base_result_dir, "DA_TUNING", "da_tuned.json")
+#     if da.get("use_tuned", True) and os.path.exists(path):
+#         with open(path) as f:
+#             t = json.load(f)
+#         da.update({k: t[k] for k in ("gamma", "rho", "nens") if k in t})
+#         print(f"DA settings from {path}: gamma = {da['gamma']}, rho = {da['rho']}, nens = {da['nens']}",
+#               flush=True)
+#     elif da.get("enabled", True):
+#         print(f"DA settings from config.yaml: gamma = {da.get('gamma')}, rho = {da.get('rho')}, "
+#               f"nens = {da.get('nens')}", flush=True)
+
+
+# def training_basins(cfg: dict) -> list[str]:
+#     s = load_json(resolve_path(cfg["paths"].get("basin_split_file", "SCE_global_params/basin_split.json")))
+#     return sorted(b.zfill(8) for b in s["train_basins"])
+
+
+# def da_settings(cfg: dict) -> dict | None:
+#     """EnKFConfig fields from config.yaml (da block); None if DA is disabled."""
+#     da = dict(cfg.get("da", {}))
+#     if not da.pop("enabled", True):
+#         print("  BUDYKO_DA skipped: da.enabled is false.", flush=True)
+#         return None
+#     fields = EnKFConfig.__dataclass_fields__
+#     return {k: v for k, v in da.items() if k in fields}
+
+
+# # =========================================================
+# # Main entry point (called by run_budyko_da_model.py)
+# # =========================================================
+# def run_simulations_from_config(cfg: dict) -> None:
+#     paths = cfg["paths"]
+#     base_result_dir = resolve_path(paths["result_dir"])
+#     d = cal.load_inputs()
+
+#     subset = cfg.get("basins", {}).get("subset")
+#     basins = [b for b in (subset or d["basins"]) if b in d["col"]]
+
+#     # one parameter set per basin from channel 1, used by all scenarios; lambda fixed per basin
+#     pb = {k.zfill(8): v for k, v in load_json(resolve_path(paths["calibrated_params"])).items()}
+#     pu = pb
+#     print("PHM parameters: channel 1 (SAC-SMA ET given), one set for all scenarios", flush=True)
+#     lam_b = cal.load_lambda(resolve_path(paths["lambda_file"]))
+
+#     def xs(p: dict, b: str, et: str) -> dict:
+#         return {k: float(p[b][k]) for k in cal.PARAMS[et]}
+
+#     def ok_base(b: str) -> bool:
+#         return b in d["col"] and b in pb
+
+#     def ok_bud(b: str) -> bool:
+#         return b in d["col"] and b in pu and b in lam_b and np.isfinite(lam_b[b])
+
+#     if cfg.get("da", {}).get("tune", False):
+#         inputs = [(b, xs(pb, b, "BASE"), xs(pu, b, "BUDYKO"), lam_b[b])
+#                   for b in training_basins(cfg) if ok_base(b) and ok_bud(b)]
+#         run_da_tuning(cfg, d, inputs, os.path.join(base_result_dir, "DA_TUNING"))
+#         return
+#     apply_tuned_da(cfg, base_result_dir)
+
+#     for sc in scenarios_from_cfg(cfg):
+#         print(f"\nScenario {sc}", flush=True)
+#         da = da_settings(cfg) if sc == "BUDYKO_DA" else None
+#         if sc == "BUDYKO_DA" and da is None:
+#             continue
+#         result_dir = os.path.join(base_result_dir, scenario_folder_name(sc))
+#         os.makedirs(result_dir, exist_ok=True)
+
+#         if da is not None:
+#             tasks = [(b, xs(pb, b, "BASE"), xs(pu, b, "BUDYKO"), lam_b[b], result_dir, {}, da)
+#                      for b in basins if ok_base(b) and ok_bud(b)]
+#         elif sc == "BUDYKO":
+#             tasks = [(b, sc, xs(pu, b, "BUDYKO"), lam_b[b], result_dir, {}) for b in basins if ok_bud(b)]
+#         else:
+#             tasks = [(b, sc, xs(pb, b, "BASE"), np.nan, result_dir, {}) for b in basins if ok_base(b)]
+
+#         rows = run_tasks(tasks, d, cfg, sc, fn=_safe_da if da is not None else None)
+#         df = pd.DataFrame(rows).sort_values("gauge_id")
+#         df.to_csv(os.path.join(result_dir, f"metrics_{sc}.csv"), index=False)
+#         summarize(df, sc)
+#         print(f"  results in {result_dir}", flush=True)
+
+
+
+
+
+
+
+
+# """
+# run_simulation.py — basin-level simulation engine (param_mode CALIBRATED,
+# "Simulation_with_BASIN_CALIB_PARAMS"), called by run_budyko_da_model.py.
+
+# Scenarios
+#     BASE       two-store model, ET = Ke * PET * min(1, S / (0.3 Smax))^2
+#     BUDYKO     two-store model, Horton Index ET (Abeshu & Li, 2021, Eq. 13),
+#                lambda per basin
+#     BUDYKO_DA  state EnKF (Moradkhani et al., 2005, Section 2; src/enkf.py) on the
+#                BUDYKO model, assimilating Budyko (Horton Index) ET computed from
+#                PET, baseflow (data/processed/Qb_SACSMA.feather) and lambda
+
+# Parameters      paths.calibrated_params, {scenario} -> BASE (BASE scenario) or
+#                 BUDYKO (BUDYKO and BUDYKO_DA); written by scripts/calibration.py --et
+# Inputs/model    shared with scripts/calibration.py (same data, warm-up, periods, KGE),
+#                 so simulations reproduce the calibration exactly.
+
+# Outputs (<result_dir>/<SCENARIO folder>/)
+#     results_<SCENARIO>_<basin>.feather   monthly P, PET, ET, Q_obs, Q_sim, Qs (quickflow Qq), Qb,
+#                                           Perc, S, G, dS, mass_residual
+#     metrics_<SCENARIO>.csv               KGE_cal (2001-2009), KGE_val (2010-2014),
+#                                           KGE_all and NSE_all (2001-2014), max |mass residual|
+#   BUDYKO_DA additionally: forecast (prior) ensemble mean/sd/percentiles of Q and ET,
+#   open-loop Q and ET, ET_obs and its error sd ET_obs_sd, analysis S and G, DA increment,
+#   innovations; metrics for the DA forecast and the open loop, NRR of the ET ensemble,
+#   sigma_HI (Horton Index residual used for the observation error).
+# """
+
+# from __future__ import annotations
+
+# import json
+# import logging
+# import os
+# import sys
+# import time
+# from multiprocessing import cpu_count, get_context
+
+# import numpy as np
+# import pandas as pd
+
+# PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+# SCRIPT_DIR = os.path.join(PROJECT_ROOT, "scripts")
+# for p in (PROJECT_ROOT, SCRIPT_DIR):
+#     if p not in sys.path:
+#         sys.path.insert(0, p)
+
+# import calibration as cal  # noqa: E402  (shared data loading, warm-up, periods, KGE)
+# from src.enkf import (EnKFConfig, budyko_et_observation, hi_residual_sigma, nrr,  # noqa: E402
+#                       obs_error_sd, run_enkf, tune_basin)
+# from src.model import run_model  # noqa: E402
+
+
+# # =========================================================
+# # Scenario helpers (unchanged interface)
+# # =========================================================
+# def scenario_folder_name(scenario: str) -> str:
+#     s = str(scenario).strip().upper()
+#     return {"BASE": "BASE_MODEL", "BUDYKO": "BUDYKO_MODEL", "BUDYKO_DA": "BUDYKO_DA"}.get(s, f"{s}_SCENARIO")
+
+
+# def normalize_scenario_key(s: str) -> str:
+#     s = str(s).strip().upper()
+#     mapping = {
+#         "ALL": "ALL", "BASE": "BASE", "BASE_MODEL": "BASE", "BASE-MODEL": "BASE",
+#         "BUDYKO": "BUDYKO", "BUDYKO_MODEL": "BUDYKO", "BUDYKO-MODEL": "BUDYKO",
+#         "BUDYKO_DA": "BUDYKO_DA", "BUDYKO_DA_MODEL": "BUDYKO_DA", "BUDYKO+DA": "BUDYKO_DA",
+#         "DA": "BUDYKO_DA", "ENKF": "BUDYKO_DA", "ASSIMILATION": "BUDYKO_DA",
+#     }
+#     if s not in mapping:
+#         raise ValueError(f"Unknown scenario: {s!r}")
+#     return mapping[s]
+
+
+# def scenarios_from_cfg(cfg: dict) -> list[str]:
+#     s = normalize_scenario_key(cfg["scenario"])
+#     return ["BASE", "BUDYKO", "BUDYKO_DA"] if s == "ALL" else [s]
+
+
+# def resolve_path(template: str, scenario: str | None = None) -> str:
+#     path = template.format(scenario=scenario) if scenario else template
+#     return path if os.path.isabs(path) else os.path.join(PROJECT_ROOT, path)
+
+
+# def load_json(path: str) -> dict:
+#     if not os.path.exists(path):
+#         raise FileNotFoundError(f"Not found: {path}\nRun the corresponding calibration first.")
+#     with open(path) as f:
+#         return json.load(f)
+
+
+# # =========================================================
+# # One basin, one scenario (shared with the global engine)
+# # =========================================================
+# def nse(obs: np.ndarray, sim: np.ndarray) -> float:
+#     m = np.isfinite(obs) & np.isfinite(sim)
+#     o, s = obs[m], sim[m]
+#     if o.size < cal.MIN_VALID_MONTHS or o.var() == 0:
+#         return np.nan
+#     return 1.0 - np.sum((o - s) ** 2) / np.sum((o - o.mean()) ** 2)
+
+
+# def simulate_basin(args) -> dict | None:
+#     """args = (basin, scenario, x (param dict), lam, result_dir, extra metric fields)."""
+#     b, scenario, x, lam, result_dir, extra = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qobs = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j]
+
+#     out = cal.simulate(P, Ep, cal.make_params(x, lam), scenario)
+#     tag = scenario.lower()
+#     df = pd.DataFrame({
+#         "time": D["idx"], "P": P, "PET": Ep,
+#         f"ET_{tag}": out["E"], "Q_obs": Qobs, f"Q_{tag}": out["Q"],
+#         "Qs": out["Qs"], "Qb": out["Qb"], "Perc": out["Perc"],
+#         "S": out["S"], "G": out["G"], "dS": out["dS"], "mass_residual": out["mass_residual"],
+#     })
+#     df.to_feather(os.path.join(result_dir, f"results_{scenario}_{b}.feather"))
+
+#     q = out["Q"]
+#     eval_mask = D["cal"] | D["val"]
+#     return {"gauge_id": b, "scenario": scenario, **extra,
+#             "KGE_cal": cal.kge_2012(Qobs[D["cal"]], q[D["cal"]]),
+#             "KGE_val": cal.kge_2012(Qobs[D["val"]], q[D["val"]]),
+#             "KGE_all": cal.kge_2012(Qobs[eval_mask], q[eval_mask]),
+#             "NSE_all": nse(Qobs[eval_mask], q[eval_mask]),
+#             "max_abs_mass_residual": float(np.nanmax(np.abs(out["mass_residual"]))),
+#             "lambda": lam if scenario == "BUDYKO" else np.nan, **x}
+
+
+# def load_qb(basins: list[str], idx) -> np.ndarray:
+#     """Monthly baseflow (mm/month) from SAC-SMA MOD_RUN, aligned to the input months and basins."""
+#     path = os.path.join(cal.DATA_DIR, "Qb_SACSMA.feather")
+#     if not os.path.exists(path):
+#         raise FileNotFoundError(f"{path} not found; create it before running BUDYKO_DA.")
+#     q = pd.read_feather(path)
+#     q["Date"] = pd.to_datetime(q["Date"])
+#     q = q.set_index("Date")
+#     q.columns = q.columns.astype(str).str.zfill(8)
+#     return q.reindex(index=idx, columns=basins).to_numpy(dtype=float)
+
+
+# def add_da_inputs(d: dict) -> None:
+#     """Add monthly baseflow (Qb) and SAC-SMA ET (ET) arrays to the shared inputs, once."""
+#     if "Qb" not in d:
+#         d["Qb"] = load_qb(d["basins"], d["idx"])
+#     if "ET" not in d:
+#         et = cal.load_monthly("ET_SACSMA.feather")
+#         d["ET"] = et.reindex(index=d["idx"], columns=d["basins"]).to_numpy(dtype=float)
+#     if "lam_period" not in d:
+#         d["lam_period"] = np.asarray(pd.DatetimeIndex(d["idx"]) < pd.Timestamp("2010-01-01"))
+
+
+# def observation(b: str, lam: float, cfg: EnKFConfig) -> tuple:
+#     """ET_obs, its error sd per month and sigma_HI for one basin."""
+#     D = cal._D
+#     j = D["col"][b]
+#     Ep, Qb = D["Ep"][:, j], D["Qb"][:, j]
+#     y = budyko_et_observation(Ep, Qb, lam, cfg.qb_min)
+#     if cfg.obs_error == "hi_residual":
+#         s_hi = hi_residual_sigma(D["ET"][:, j], Ep, Qb, lam, D["lam_period"])
+#         if not np.isfinite(s_hi):
+#             return y, None, np.nan
+#         return y, obs_error_sd(Ep, Qb, y, lam, s_hi, cfg.obs_sd_min_frac), s_hi
+#     return y, None, np.nan
+
+
+# def warmup_states(P, Ep, p, scenario):
+#     """Initial states identical to calibration.simulate (first 12 months cycled)."""
+#     S, G = 0.5 * p.Smax, 0.0
+#     for _ in range(cal.WARMUP_CYCLES):
+#         w = run_model(P[:12], Ep[:12], p, S, G, scenario)
+#         S, G = w["S"][-1], w["G"][-1]
+#     return S, G
+
+
+# def simulate_basin_da(args) -> dict | None:
+#     """args = (basin, x, lam, result_dir, extra, da_cfg dict)."""
+#     b, x, lam, result_dir, extra, da = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qobs, Qb = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j], D["Qb"][:, j]
+#     p = cal.make_params(x, lam)
+#     cfg = EnKFConfig(**da)
+
+#     y, y_sd, s_hi = observation(b, lam, cfg)
+#     if cfg.obs_error == "hi_residual" and y_sd is None:
+#         return None                                  # no Horton Index residual available for this basin
+#     S0, G0 = warmup_states(P, Ep, p, "BUDYKO")
+#     a = run_enkf(P, Ep, y, p, S0, G0, cfg, assimilate=True, y_sd=y_sd)
+#     o = run_enkf(P, Ep, y, p, S0, G0, cfg, assimilate=False, y_sd=y_sd)
+#     sd = y_sd if y_sd is not None else cfg.rho * y
+
+#     pd.DataFrame({
+#         "time": D["idx"], "P": P, "PET": Ep, "Qb_obs": Qb, "ET_obs": y, "ET_obs_sd": sd, "Q_obs": Qobs,
+#         "ET_da": a["ET_f"], "ET_da_sd": a["ET_f_sd"],
+#         "Q_da": a["Q_f"], "Q_da_sd": a["Q_f_sd"], "Q_da_p05": a["Q_f_p05"], "Q_da_p95": a["Q_f_p95"],
+#         "ET_ol": o["ET_f"], "Q_ol": o["Q_f"], "Q_ol_p05": o["Q_f_p05"], "Q_ol_p95": o["Q_f_p95"],
+#         "S_a": a["S_a"], "G_a": a["G_a"], "dS_forecast": a["dS_f"],
+#         "increment": a["increment"], "bound_adjust": a["bound_adjust"],
+#         "innovation": a["innovation"], "assimilated": a["assimilated"],
+#         "mass_residual_forecast": a["mass_residual"],
+#     }).to_feather(os.path.join(result_dir, f"results_BUDYKO_DA_{b}.feather"))
+
+#     c, v = D["cal"], D["val"]
+#     ev = c | v
+#     return {"gauge_id": b, "scenario": "BUDYKO_DA", **extra, "lambda": lam, "sigma_HI": s_hi,
+#             "median_obs_sd_rel": float(np.nanmedian(sd[ev] / y[ev])),
+#             "KGE_cal": cal.kge_2012(Qobs[c], a["Q_f"][c]),
+#             "KGE_val": cal.kge_2012(Qobs[v], a["Q_f"][v]),
+#             "KGE_all": cal.kge_2012(Qobs[ev], a["Q_f"][ev]),
+#             "NSE_all": nse(Qobs[ev], a["Q_f"][ev]),
+#             "KGE_cal_openloop": cal.kge_2012(Qobs[c], o["Q_f"][c]),
+#             "KGE_val_openloop": cal.kge_2012(Qobs[v], o["Q_f"][v]),
+#             "KGE_ET_da": cal.kge_2012(y[ev], a["ET_f"][ev]),
+#             "KGE_ET_openloop": cal.kge_2012(y[ev], o["ET_f"][ev]),
+#             "NRR_ET": nrr(a["ET_f_ens"][ev], y[ev]),
+#             "n_assimilated": int(a["assimilated"][ev].sum()),
+#             "mean_abs_increment": float(np.nanmean(np.abs(a["increment"][ev]))),
+#             "mean_increment": float(np.nanmean(a["increment"][ev])),
+#             "max_abs_mass_residual": float(np.nanmax(np.abs(a["mass_residual"]))), **x}
+
+
+# # =========================================================
+# # DA tuning (da.tune: true) — Moradkhani et al. (2005), Sections 2.2-2.3
+# # =========================================================
+# def _tune_task(args):
+#     b, x, lam, base, combos = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep = D["P"][:, j], D["Ep"][:, j]
+#     p = cal.make_params(x, lam)
+#     y, y_sd, _ = observation(b, lam, base)
+#     if base.obs_error == "hi_residual" and y_sd is None:
+#         return []
+#     S0, G0 = warmup_states(P, Ep, p, "BUDYKO")
+#     return tune_basin(P, Ep, y, p, S0, G0, base, combos, D["cal"], y_sd=y_sd)
+
+
+# def run_da_tuning(cfg: dict, d: dict, basin_inputs: list[tuple], result_dir: str) -> None:
+#     """
+#     basin_inputs: [(basin, param dict, lambda), ...] for the training basins.
+#     Grid over da.tune_gammas (x da.tune_rhos when obs_error = "rho") at nens = da.nens,
+#     then a sweep over da.tune_nens at the setting with median NRR closest to 1
+#     (calibration period). With obs_error = "hi_residual" the observation error comes
+#     from the data and only gamma and n are tuned.
+#     """
+#     da = dict(cfg.get("da", {}))
+#     base = EnKFConfig(**{k: v for k, v in da.items() if k in EnKFConfig.__dataclass_fields__})
+#     gammas = da.get("tune_gammas", [0.01, 0.025, 0.05, 0.10, 0.15, 0.20, 0.25])
+#     rhos = (da.get("tune_rhos", [0.05, 0.10, 0.15, 0.20, 0.25]) if base.obs_error == "rho"
+#             else [0.0])                                       # rho not used with hi_residual
+#     nens_sweep = da.get("tune_nens", [20, 30, 40, 50, 60, 80, 100])
+#     os.makedirs(result_dir, exist_ok=True)
+#     add_da_inputs(d)
+#     print(f"DA tuning on {len(basin_inputs)} training basins (calibration period) | "
+#           f"observation error: {base.obs_error}", flush=True)
+
+#     def collect(combos, label):
+#         tasks = [(b, x, lam, base, combos) for b, x, lam in basin_inputs]
+#         rows = [r for res in run_tasks(tasks, d, cfg, label, fn=_tune_task) for r in res]
+#         df = pd.DataFrame(rows, columns=["gamma", "rho", "nens", "NRR"])
+#         g = df.groupby(["gamma", "rho", "nens"])["NRR"]
+#         return pd.DataFrame({"NRR_median": g.median(), "NRR_q25": g.quantile(0.25),
+#                              "NRR_q75": g.quantile(0.75), "n_basins": g.count()}).reset_index()
+
+#     grid = collect([(gm, rh, base.nens) for gm in gammas for rh in rhos], "tuning grid")
+#     best = grid.iloc[(grid["NRR_median"] - 1.0).abs().argmin()]
+#     if base.obs_error == "rho":
+#         print(f"\nMedian NRR (nens = {base.nens}); rows gamma, columns rho:")
+#         print(grid.pivot(index="gamma", columns="rho", values="NRR_median").round(3).to_string())
+#     else:
+#         print(f"\nNRR by gamma (nens = {base.nens}; observation error from the Horton Index residual):")
+#         print(grid[["gamma", "NRR_median", "NRR_q25", "NRR_q75"]].round(3).to_string(index=False))
+#     print(f"Closest to 1: gamma = {best.gamma}" + (f", rho = {best.rho}" if base.obs_error == "rho" else "")
+#           + f", NRR = {best.NRR_median:.3f}", flush=True)
+
+#     sweep = collect([(best.gamma, best.rho, n) for n in nens_sweep], "ensemble size")
+#     print("\nEnsemble size at the selected setting:")
+#     print(sweep[["nens", "NRR_median", "NRR_q25", "NRR_q75"]].round(3).to_string(index=False))
+#     # smallest ensemble whose median NRR is within 0.005 of the best (closest to 1)
+#     dev = (sweep["NRR_median"] - 1.0).abs()
+#     nens_best = int(sweep.loc[dev <= dev.min() + 0.005, "nens"].min())
+
+#     path = os.path.join(result_dir, "enkf_tuning_nrr.csv")
+#     pd.concat([grid.assign(stage="grid"), sweep.assign(stage="ensemble_size")]).to_csv(path, index=False)
+#     tuned = {"gamma": float(best.gamma), "rho": float(best.rho), "nens": nens_best,
+#              "NRR_median": float(sweep.loc[sweep["nens"] == nens_best, "NRR_median"].iloc[0]),
+#              "init_std_frac": base.init_std_frac, "obs_error": base.obs_error}
+#     with open(os.path.join(result_dir, "da_tuned.json"), "w") as f:
+#         json.dump(tuned, f, indent=2)
+#     print(f"\nSelected: gamma = {tuned['gamma']}"
+#           + (f", rho = {tuned['rho']}" if base.obs_error == "rho" else "") + f", nens = {nens_best} "
+#           f"(median NRR {tuned['NRR_median']:.3f})")
+#     print(f"Saved {path}\nSaved {os.path.join(result_dir, 'da_tuned.json')} (used by the simulation step)",
+#           flush=True)
+
+
+# def run_tasks(tasks: list, d: dict, cfg: dict, desc: str, fn=None) -> list[dict]:
+#     par = cfg.get("parallel", {})
+#     workers = int(par.get("max_workers", -1))
+#     if workers <= 0:                      # Slurm allocation if present, else all cores but one
+#         workers = int(os.environ.get("SLURM_CPUS_PER_TASK", max(1, cpu_count() - 1)))
+#     cal.init_worker(d)
+#     rows, t = [], time.time()
+#     if bool(par.get("enabled", True)) and workers > 1:
+#         with get_context("spawn").Pool(workers, initializer=cal.init_worker, initargs=(d,)) as pool:
+#             for n, r in enumerate(pool.imap_unordered(fn or _safe, tasks), 1):
+#                 if r is not None:
+#                     rows.append(r)
+#                 if n % 50 == 0 or n == len(tasks):
+#                     print(f"  {desc}: {n}/{len(tasks)} ({time.time() - t:.0f} s)", flush=True)
+#     else:
+#         for n, task in enumerate(tasks, 1):
+#             r = (fn or _safe)(task)
+#             if r is not None:
+#                 rows.append(r)
+#     return rows
+
+
+# def _safe(task):
+#     try:
+#         return simulate_basin(task)
+#     except Exception as exc:  # keep the run going, report the basin
+#         logging.error(f"Basin {task[0]} ({task[1]}) failed: {exc}")
+#         return None
+
+
+# def _safe_da(task):
+#     try:
+#         return simulate_basin_da(task)
+#     except Exception as exc:
+#         logging.error(f"Basin {task[0]} (BUDYKO_DA) failed: {exc}")
+#         return None
+
+
+# def summarize(df: pd.DataFrame, label: str) -> None:
+#     print(f"  {label}: n = {len(df)} | median KGE cal {df['KGE_cal'].median():.3f}, "
+#           f"val {df['KGE_val'].median():.3f} | KGE_val >= 0.5: {(df['KGE_val'] >= 0.5).mean():.3f} | "
+#           f"max |mass residual| {df['max_abs_mass_residual'].max():.2e} mm", flush=True)
+#     if "NRR_ET" in df:
+#         print(f"  {label}: open loop median KGE cal {df['KGE_cal_openloop'].median():.3f}, "
+#               f"val {df['KGE_val_openloop'].median():.3f} | median NRR(ET) {df['NRR_ET'].median():.3f} | "
+#               f"median |increment| {df['mean_abs_increment'].median():.2f} mm/month", flush=True)
+#         if "sigma_HI" in df and df["sigma_HI"].notna().any():
+#             print(f"  {label}: median sigma_HI {df['sigma_HI'].median():.3f} | median obs error sd / ET_obs "
+#                   f"{df['median_obs_sd_rel'].median():.3f}", flush=True)
+
+
+# def apply_tuned_da(cfg: dict, base_result_dir: str) -> None:
+#     """If da.use_tuned is true and DA_TUNING/da_tuned.json exists, use its gamma, rho, nens."""
+#     da = cfg.setdefault("da", {})
+#     path = os.path.join(base_result_dir, "DA_TUNING", "da_tuned.json")
+#     if da.get("use_tuned", True) and os.path.exists(path):
+#         with open(path) as f:
+#             t = json.load(f)
+#         da.update({k: t[k] for k in ("gamma", "rho", "nens") if k in t})
+#         obs = da.get("obs_error", "hi_residual")
+#         print(f"DA settings from {path}: gamma = {da['gamma']}, nens = {da['nens']}, observation error "
+#               + (f"rho = {da['rho']}" if obs == "rho" else "from the Horton Index residual"), flush=True)
+#     elif da.get("enabled", True):
+#         print(f"DA settings from config.yaml: gamma = {da.get('gamma')}, rho = {da.get('rho')}, "
+#               f"nens = {da.get('nens')}", flush=True)
+
+
+# def training_basins(cfg: dict) -> list[str]:
+#     s = load_json(resolve_path(cfg["paths"].get("basin_split_file", "SCE_global_params/basin_split.json")))
+#     return sorted(b.zfill(8) for b in s["train_basins"])
+
+
+# def da_settings(cfg: dict) -> dict | None:
+#     """EnKFConfig fields from config.yaml (da block); None if DA is disabled."""
+#     da = dict(cfg.get("da", {}))
+#     if not da.pop("enabled", True):
+#         print("  BUDYKO_DA skipped: da.enabled is false.", flush=True)
+#         return None
+#     fields = EnKFConfig.__dataclass_fields__
+#     return {k: v for k, v in da.items() if k in fields}
+
+
+# # =========================================================
+# # Main entry point (called by run_budyko_da_model.py)
+# # =========================================================
+# def run_simulations_from_config(cfg: dict) -> None:
+#     paths = cfg["paths"]
+#     base_result_dir = resolve_path(paths["result_dir"])
+#     d = cal.load_inputs()
+#     lam_basin = {k.zfill(8): float(v) for k, v in
+#                  load_json(resolve_path(paths.get("basin_lambda", os.path.relpath(cal.LAMBDA_FILE, PROJECT_ROOT)))).items()}
+
+#     subset = cfg.get("basins", {}).get("subset")
+#     basins = [b for b in (subset or d["basins"]) if b in d["col"]]
+
+#     if cfg.get("da", {}).get("tune", False):
+#         params = {k.zfill(8): v for k, v in load_json(resolve_path(paths["calibrated_params"], "BUDYKO")).items()}
+#         inputs = [(b, {k: float(params[b][k]) for k in cal.PARAMS["BUDYKO"]}, lam_basin[b])
+#                   for b in training_basins(cfg) if b in d["col"] and b in params and b in lam_basin]
+#         run_da_tuning(cfg, d, inputs, os.path.join(base_result_dir, "DA_TUNING"))
+#         return
+#     apply_tuned_da(cfg, base_result_dir)
+
+#     for sc in scenarios_from_cfg(cfg):
+#         print(f"\nScenario {sc}", flush=True)
+#         model_sc = "BUDYKO" if sc == "BUDYKO_DA" else sc
+#         da = da_settings(cfg) if sc == "BUDYKO_DA" else None
+#         if sc == "BUDYKO_DA" and da is None:
+#             continue
+#         if sc == "BUDYKO_DA":
+#             add_da_inputs(d)
+
+#         params = {k.zfill(8): v for k, v in load_json(resolve_path(paths["calibrated_params"], model_sc)).items()}
+#         result_dir = os.path.join(base_result_dir, scenario_folder_name(sc))
+#         os.makedirs(result_dir, exist_ok=True)
+
+#         tasks = []
+#         for b in basins:
+#             if b not in params:
+#                 continue
+#             lam = lam_basin.get(b, np.nan) if model_sc == "BUDYKO" else np.nan
+#             if model_sc == "BUDYKO" and not np.isfinite(lam):
+#                 continue
+#             x = {k: float(params[b][k]) for k in cal.PARAMS[model_sc]}
+#             tasks.append((b, x, lam, result_dir, {}, da) if da is not None
+#                          else (b, sc, x, lam, result_dir, {}))
+
+#         rows = run_tasks(tasks, d, cfg, sc, fn=_safe_da if da is not None else None)
+#         df = pd.DataFrame(rows).sort_values("gauge_id")
+#         df.to_csv(os.path.join(result_dir, f"metrics_{sc}.csv"), index=False)
+#         summarize(df, sc)
+#         print(f"  results in {result_dir}", flush=True)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# """
+# run_simulation.py — basin-level simulation engine (param_mode CALIBRATED,
+# "Simulation_with_BASIN_CALIB_PARAMS"), called by run_budyko_da_model.py.
+
+# Scenarios
+#     BASE       two-store model, ET = Ke * PET * min(1, S / (LP * Smax)) (HBV form)
+#     BUDYKO     two-store model, Horton Index ET (Abeshu & Li, 2021, Eq. 13),
+#                lambda per basin
+#     BUDYKO_DA  state EnKF (Moradkhani et al., 2005, Section 2; src/enkf.py) on the
+#                BUDYKO model, assimilating Budyko (Horton Index) ET computed from
+#                PET, baseflow (data/processed/Qb_SACSMA.feather) and lambda
+
+# Parameters      paths.calibrated_params, {scenario} -> BASE (BASE scenario) or
+#                 BUDYKO (BUDYKO and BUDYKO_DA); written by scripts/calibration.py --et
+# Inputs/model    shared with scripts/calibration.py (same data, warm-up, periods, KGE),
+#                 so simulations reproduce the calibration exactly.
+
+# Outputs (<result_dir>/<SCENARIO folder>/)
+#     results_<SCENARIO>_<basin>.feather   monthly P, PET, ET, Q_obs, Q_sim, Qs, Qb, R,
+#                                           Perc, S, G, dS, mass_residual
+#     metrics_<SCENARIO>.csv               KGE_cal (2001-2009), KGE_val (2010-2014),
+#                                           KGE_all and NSE_all (2001-2014), max |mass residual|
+#   BUDYKO_DA additionally: forecast (prior) ensemble mean/sd/percentiles of Q and ET,
+#   open-loop Q and ET, ET_obs, analysis S and G, DA increment, innovations;
+#   metrics for the DA forecast and the open loop, NRR of the ET ensemble.
+# """
+
+# from __future__ import annotations
+
+# import json
+# import logging
+# import os
+# import sys
+# import time
+# from multiprocessing import cpu_count, get_context
+
+# import numpy as np
+# import pandas as pd
+
+# PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+# SCRIPT_DIR = os.path.join(PROJECT_ROOT, "scripts")
+# for p in (PROJECT_ROOT, SCRIPT_DIR):
+#     if p not in sys.path:
+#         sys.path.insert(0, p)
+
+# import calibration as cal  # noqa: E402  (shared data loading, warm-up, periods, KGE)
+# from src.enkf import EnKFConfig, budyko_et_observation, nrr, run_enkf, tune_basin  # noqa: E402
+# from src.model import run_model  # noqa: E402
+
+
+# # =========================================================
+# # Scenario helpers (unchanged interface)
+# # =========================================================
+# def scenario_folder_name(scenario: str) -> str:
+#     s = str(scenario).strip().upper()
+#     return {"BASE": "BASE_MODEL", "BUDYKO": "BUDYKO_MODEL", "BUDYKO_DA": "BUDYKO_DA"}.get(s, f"{s}_SCENARIO")
+
+
+# def normalize_scenario_key(s: str) -> str:
+#     s = str(s).strip().upper()
+#     mapping = {
+#         "ALL": "ALL", "BASE": "BASE", "BASE_MODEL": "BASE", "BASE-MODEL": "BASE",
+#         "BUDYKO": "BUDYKO", "BUDYKO_MODEL": "BUDYKO", "BUDYKO-MODEL": "BUDYKO",
+#         "BUDYKO_DA": "BUDYKO_DA", "BUDYKO_DA_MODEL": "BUDYKO_DA", "BUDYKO+DA": "BUDYKO_DA",
+#         "DA": "BUDYKO_DA", "ENKF": "BUDYKO_DA", "ASSIMILATION": "BUDYKO_DA",
+#     }
+#     if s not in mapping:
+#         raise ValueError(f"Unknown scenario: {s!r}")
+#     return mapping[s]
+
+
+# def scenarios_from_cfg(cfg: dict) -> list[str]:
+#     s = normalize_scenario_key(cfg["scenario"])
+#     return ["BASE", "BUDYKO", "BUDYKO_DA"] if s == "ALL" else [s]
+
+
+# def resolve_path(template: str, scenario: str | None = None) -> str:
+#     path = template.format(scenario=scenario) if scenario else template
+#     return path if os.path.isabs(path) else os.path.join(PROJECT_ROOT, path)
+
+
+# def load_json(path: str) -> dict:
+#     if not os.path.exists(path):
+#         raise FileNotFoundError(f"Not found: {path}\nRun the corresponding calibration first.")
+#     with open(path) as f:
+#         return json.load(f)
+
+
+# # =========================================================
+# # One basin, one scenario (shared with the global engine)
+# # =========================================================
+# def nse(obs: np.ndarray, sim: np.ndarray) -> float:
+#     m = np.isfinite(obs) & np.isfinite(sim)
+#     o, s = obs[m], sim[m]
+#     if o.size < cal.MIN_VALID_MONTHS or o.var() == 0:
+#         return np.nan
+#     return 1.0 - np.sum((o - s) ** 2) / np.sum((o - o.mean()) ** 2)
+
+
+# def simulate_basin(args) -> dict | None:
+#     """args = (basin, scenario, x (param dict), lam, result_dir, extra metric fields)."""
+#     b, scenario, x, lam, result_dir, extra = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qobs = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j]
+
+#     out = cal.simulate(P, Ep, cal.make_params(x, lam), scenario)
+#     tag = scenario.lower()
+#     df = pd.DataFrame({
+#         "time": D["idx"], "P": P, "PET": Ep,
+#         f"ET_{tag}": out["E"], "Q_obs": Qobs, f"Q_{tag}": out["Q"],
+#         "Qs": out["Qs"], "Qb": out["Qb"], "R": out["R"], "Perc": out["Perc"],
+#         "S": out["S"], "G": out["G"], "dS": out["dS"], "mass_residual": out["mass_residual"],
+#     })
+#     df.to_feather(os.path.join(result_dir, f"results_{scenario}_{b}.feather"))
+
+#     q = out["Q"]
+#     eval_mask = D["cal"] | D["val"]
+#     return {"gauge_id": b, "scenario": scenario, **extra,
+#             "KGE_cal": cal.kge_2012(Qobs[D["cal"]], q[D["cal"]]),
+#             "KGE_val": cal.kge_2012(Qobs[D["val"]], q[D["val"]]),
+#             "KGE_all": cal.kge_2012(Qobs[eval_mask], q[eval_mask]),
+#             "NSE_all": nse(Qobs[eval_mask], q[eval_mask]),
+#             "max_abs_mass_residual": float(np.nanmax(np.abs(out["mass_residual"]))),
+#             "lambda": lam if scenario == "BUDYKO" else np.nan, **x}
+
+
+# def load_qb(basins: list[str], idx) -> np.ndarray:
+#     """Monthly baseflow (mm/month) from SAC-SMA MOD_RUN, aligned to the input months and basins."""
+#     path = os.path.join(cal.DATA_DIR, "Qb_SACSMA.feather")
+#     if not os.path.exists(path):
+#         raise FileNotFoundError(f"{path} not found; create it before running BUDYKO_DA.")
+#     q = pd.read_feather(path)
+#     q["Date"] = pd.to_datetime(q["Date"])
+#     q = q.set_index("Date")
+#     q.columns = q.columns.astype(str).str.zfill(8)
+#     return q.reindex(index=idx, columns=basins).to_numpy(dtype=float)
+
+
+# def warmup_states(P, Ep, p, scenario):
+#     """Initial states identical to calibration.simulate (first 12 months cycled)."""
+#     S, G = 0.5 * p.Smax, 0.0
+#     for _ in range(cal.WARMUP_CYCLES):
+#         w = run_model(P[:12], Ep[:12], p, S, G, scenario)
+#         S, G = w["S"][-1], w["G"][-1]
+#     return S, G
+
+
+# def simulate_basin_da(args) -> dict | None:
+#     """args = (basin, x, lam, result_dir, extra, da_cfg dict)."""
+#     b, x, lam, result_dir, extra, da = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qobs, Qb = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j], D["Qb"][:, j]
+#     p = cal.make_params(x, lam)
+#     cfg = EnKFConfig(**da)
+
+#     y = budyko_et_observation(Ep, Qb, lam, cfg.qb_min)
+#     S0, G0 = warmup_states(P, Ep, p, "BUDYKO")
+#     a = run_enkf(P, Ep, y, p, S0, G0, cfg, assimilate=True)
+#     o = run_enkf(P, Ep, y, p, S0, G0, cfg, assimilate=False)
+
+#     pd.DataFrame({
+#         "time": D["idx"], "P": P, "PET": Ep, "Qb_obs": Qb, "ET_obs": y, "Q_obs": Qobs,
+#         "ET_da": a["ET_f"], "ET_da_sd": a["ET_f_sd"],
+#         "Q_da": a["Q_f"], "Q_da_sd": a["Q_f_sd"], "Q_da_p05": a["Q_f_p05"], "Q_da_p95": a["Q_f_p95"],
+#         "ET_ol": o["ET_f"], "Q_ol": o["Q_f"], "Q_ol_p05": o["Q_f_p05"], "Q_ol_p95": o["Q_f_p95"],
+#         "S_a": a["S_a"], "G_a": a["G_a"], "dS_forecast": a["dS_f"],
+#         "increment": a["increment"], "bound_adjust": a["bound_adjust"],
+#         "innovation": a["innovation"], "assimilated": a["assimilated"],
+#         "mass_residual_forecast": a["mass_residual"],
+#     }).to_feather(os.path.join(result_dir, f"results_BUDYKO_DA_{b}.feather"))
+
+#     c, v = D["cal"], D["val"]
+#     ev = c | v
+#     return {"gauge_id": b, "scenario": "BUDYKO_DA", **extra, "lambda": lam,
+#             "KGE_cal": cal.kge_2012(Qobs[c], a["Q_f"][c]),
+#             "KGE_val": cal.kge_2012(Qobs[v], a["Q_f"][v]),
+#             "KGE_all": cal.kge_2012(Qobs[ev], a["Q_f"][ev]),
+#             "NSE_all": nse(Qobs[ev], a["Q_f"][ev]),
+#             "KGE_cal_openloop": cal.kge_2012(Qobs[c], o["Q_f"][c]),
+#             "KGE_val_openloop": cal.kge_2012(Qobs[v], o["Q_f"][v]),
+#             "KGE_ET_da": cal.kge_2012(y[ev], a["ET_f"][ev]),
+#             "KGE_ET_openloop": cal.kge_2012(y[ev], o["ET_f"][ev]),
+#             "NRR_ET": nrr(a["ET_f_ens"][ev], y[ev]),
+#             "n_assimilated": int(a["assimilated"][ev].sum()),
+#             "mean_abs_increment": float(np.nanmean(np.abs(a["increment"][ev]))),
+#             "mean_increment": float(np.nanmean(a["increment"][ev])),
+#             "max_abs_mass_residual": float(np.nanmax(np.abs(a["mass_residual"]))), **x}
+
+
+# # =========================================================
+# # DA tuning (da.tune: true) — Moradkhani et al. (2005), Sections 2.2-2.3
+# # =========================================================
+# def _tune_task(args):
+#     b, x, lam, base, combos = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qb = D["P"][:, j], D["Ep"][:, j], D["Qb"][:, j]
+#     p = cal.make_params(x, lam)
+#     y = budyko_et_observation(Ep, Qb, lam, base.qb_min)
+#     S0, G0 = warmup_states(P, Ep, p, "BUDYKO")
+#     return tune_basin(P, Ep, y, p, S0, G0, base, combos, D["cal"])
+
+
+# def run_da_tuning(cfg: dict, d: dict, basin_inputs: list[tuple], result_dir: str) -> None:
+#     """
+#     basin_inputs: [(basin, param dict, lambda), ...] for the training basins.
+#     Grid over da.tune_gammas x da.tune_rhos at nens = da.nens, then a sweep over
+#     da.tune_nens at the combination with median NRR closest to 1 (calibration period).
+#     """
+#     da = dict(cfg.get("da", {}))
+#     base = EnKFConfig(**{k: v for k, v in da.items() if k in EnKFConfig.__dataclass_fields__})
+#     gammas = da.get("tune_gammas", [0.01, 0.025, 0.05, 0.10, 0.15, 0.20, 0.25])
+#     rhos = da.get("tune_rhos", [0.05, 0.10, 0.15, 0.20, 0.25])
+#     nens_sweep = da.get("tune_nens", [20, 30, 40, 50, 60, 80, 100])
+#     os.makedirs(result_dir, exist_ok=True)
+#     if "Qb" not in d:
+#         d["Qb"] = load_qb(d["basins"], d["idx"])
+#     print(f"DA tuning on {len(basin_inputs)} training basins (calibration period)", flush=True)
+
+#     def collect(combos, label):
+#         tasks = [(b, x, lam, base, combos) for b, x, lam in basin_inputs]
+#         rows = [r for res in run_tasks(tasks, d, cfg, label, fn=_tune_task) for r in res]
+#         df = pd.DataFrame(rows, columns=["gamma", "rho", "nens", "NRR"])
+#         g = df.groupby(["gamma", "rho", "nens"])["NRR"]
+#         return pd.DataFrame({"NRR_median": g.median(), "NRR_q25": g.quantile(0.25),
+#                              "NRR_q75": g.quantile(0.75), "n_basins": g.count()}).reset_index()
+
+#     grid = collect([(gm, rh, base.nens) for gm in gammas for rh in rhos], "tuning grid")
+#     best = grid.iloc[(grid["NRR_median"] - 1.0).abs().argmin()]
+#     print(f"\nMedian NRR (nens = {base.nens}); rows gamma, columns rho:")
+#     print(grid.pivot(index="gamma", columns="rho", values="NRR_median").round(3).to_string())
+#     print(f"Closest to 1: gamma = {best.gamma}, rho = {best.rho}, NRR = {best.NRR_median:.3f}", flush=True)
+
+#     sweep = collect([(best.gamma, best.rho, n) for n in nens_sweep], "ensemble size")
+#     print("\nEnsemble size at the selected gamma and rho:")
+#     print(sweep[["nens", "NRR_median", "NRR_q25", "NRR_q75"]].round(3).to_string(index=False))
+#     # smallest ensemble whose median NRR is within 0.005 of the best (closest to 1)
+#     dev = (sweep["NRR_median"] - 1.0).abs()
+#     nens_best = int(sweep.loc[dev <= dev.min() + 0.005, "nens"].min())
+
+#     path = os.path.join(result_dir, "enkf_tuning_nrr.csv")
+#     pd.concat([grid.assign(stage="grid"), sweep.assign(stage="ensemble_size")]).to_csv(path, index=False)
+#     tuned = {"gamma": float(best.gamma), "rho": float(best.rho), "nens": nens_best,
+#              "NRR_median": float(sweep.loc[sweep["nens"] == nens_best, "NRR_median"].iloc[0]),
+#              "init_std_frac": base.init_std_frac}
+#     with open(os.path.join(result_dir, "da_tuned.json"), "w") as f:
+#         json.dump(tuned, f, indent=2)
+#     print(f"\nSelected: gamma = {tuned['gamma']}, rho = {tuned['rho']}, nens = {nens_best} "
+#           f"(median NRR {tuned['NRR_median']:.3f})")
+#     print(f"Saved {path}\nSaved {os.path.join(result_dir, 'da_tuned.json')} (used by the simulation step)",
+#           flush=True)
+
+
+# def run_tasks(tasks: list, d: dict, cfg: dict, desc: str, fn=None) -> list[dict]:
+#     par = cfg.get("parallel", {})
+#     workers = int(par.get("max_workers", -1))
+#     workers = max(1, cpu_count() - 1) if workers <= 0 else workers
+#     cal.init_worker(d)
+#     rows, t = [], time.time()
+#     if bool(par.get("enabled", True)) and workers > 1:
+#         with get_context("spawn").Pool(workers, initializer=cal.init_worker, initargs=(d,)) as pool:
+#             for n, r in enumerate(pool.imap_unordered(fn or _safe, tasks), 1):
+#                 if r is not None:
+#                     rows.append(r)
+#                 if n % 50 == 0 or n == len(tasks):
+#                     print(f"  {desc}: {n}/{len(tasks)} ({time.time() - t:.0f} s)", flush=True)
+#     else:
+#         for n, task in enumerate(tasks, 1):
+#             r = (fn or _safe)(task)
+#             if r is not None:
+#                 rows.append(r)
+#     return rows
+
+
+# def _safe(task):
+#     try:
+#         return simulate_basin(task)
+#     except Exception as exc:  # keep the run going, report the basin
+#         logging.error(f"Basin {task[0]} ({task[1]}) failed: {exc}")
+#         return None
+
+
+# def _safe_da(task):
+#     try:
+#         return simulate_basin_da(task)
+#     except Exception as exc:
+#         logging.error(f"Basin {task[0]} (BUDYKO_DA) failed: {exc}")
+#         return None
+
+
+# def summarize(df: pd.DataFrame, label: str) -> None:
+#     print(f"  {label}: n = {len(df)} | median KGE cal {df['KGE_cal'].median():.3f}, "
+#           f"val {df['KGE_val'].median():.3f} | KGE_val >= 0.5: {(df['KGE_val'] >= 0.5).mean():.3f} | "
+#           f"max |mass residual| {df['max_abs_mass_residual'].max():.2e} mm", flush=True)
+#     if "NRR_ET" in df:
+#         print(f"  {label}: open loop median KGE cal {df['KGE_cal_openloop'].median():.3f}, "
+#               f"val {df['KGE_val_openloop'].median():.3f} | median NRR(ET) {df['NRR_ET'].median():.3f} | "
+#               f"median |increment| {df['mean_abs_increment'].median():.2f} mm/month", flush=True)
+
+
+# def apply_tuned_da(cfg: dict, base_result_dir: str) -> None:
+#     """If da.use_tuned is true and DA_TUNING/da_tuned.json exists, use its gamma, rho, nens."""
+#     da = cfg.setdefault("da", {})
+#     path = os.path.join(base_result_dir, "DA_TUNING", "da_tuned.json")
+#     if da.get("use_tuned", True) and os.path.exists(path):
+#         with open(path) as f:
+#             t = json.load(f)
+#         da.update({k: t[k] for k in ("gamma", "rho", "nens") if k in t})
+#         print(f"DA settings from {path}: gamma = {da['gamma']}, rho = {da['rho']}, nens = {da['nens']}",
+#               flush=True)
+#     elif da.get("enabled", True):
+#         print(f"DA settings from config.yaml: gamma = {da.get('gamma')}, rho = {da.get('rho')}, "
+#               f"nens = {da.get('nens')}", flush=True)
+
+
+# def training_basins(cfg: dict) -> list[str]:
+#     s = load_json(resolve_path(cfg["paths"].get("basin_split_file", "SCE_global_params/basin_split.json")))
+#     return sorted(b.zfill(8) for b in s["train_basins"])
+
+
+# def da_settings(cfg: dict) -> dict | None:
+#     """EnKFConfig fields from config.yaml (da block); None if DA is disabled."""
+#     da = dict(cfg.get("da", {}))
+#     if not da.pop("enabled", True):
+#         print("  BUDYKO_DA skipped: da.enabled is false.", flush=True)
+#         return None
+#     fields = EnKFConfig.__dataclass_fields__
+#     return {k: v for k, v in da.items() if k in fields}
+
+
+# # =========================================================
+# # Main entry point (called by run_budyko_da_model.py)
+# # =========================================================
+# def run_simulations_from_config(cfg: dict) -> None:
+#     paths = cfg["paths"]
+#     base_result_dir = resolve_path(paths["result_dir"])
+#     d = cal.load_inputs()
+#     lam_basin = {k.zfill(8): float(v) for k, v in
+#                  load_json(resolve_path(paths.get("basin_lambda", os.path.relpath(cal.LAMBDA_FILE, PROJECT_ROOT)))).items()}
+
+#     subset = cfg.get("basins", {}).get("subset")
+#     basins = [b for b in (subset or d["basins"]) if b in d["col"]]
+
+#     if cfg.get("da", {}).get("tune", False):
+#         params = {k.zfill(8): v for k, v in load_json(resolve_path(paths["calibrated_params"], "BUDYKO")).items()}
+#         inputs = [(b, {k: float(params[b][k]) for k in cal.PARAMS["BUDYKO"]}, lam_basin[b])
+#                   for b in training_basins(cfg) if b in d["col"] and b in params and b in lam_basin]
+#         run_da_tuning(cfg, d, inputs, os.path.join(base_result_dir, "DA_TUNING"))
+#         return
+#     apply_tuned_da(cfg, base_result_dir)
+
+#     for sc in scenarios_from_cfg(cfg):
+#         print(f"\nScenario {sc}", flush=True)
+#         model_sc = "BUDYKO" if sc == "BUDYKO_DA" else sc
+#         da = da_settings(cfg) if sc == "BUDYKO_DA" else None
+#         if sc == "BUDYKO_DA" and da is None:
+#             continue
+#         if sc == "BUDYKO_DA" and "Qb" not in d:
+#             d["Qb"] = load_qb(d["basins"], d["idx"])
+
+#         params = {k.zfill(8): v for k, v in load_json(resolve_path(paths["calibrated_params"], model_sc)).items()}
+#         result_dir = os.path.join(base_result_dir, scenario_folder_name(sc))
+#         os.makedirs(result_dir, exist_ok=True)
+
+#         tasks = []
+#         for b in basins:
+#             if b not in params:
+#                 continue
+#             lam = lam_basin.get(b, np.nan) if model_sc == "BUDYKO" else np.nan
+#             if model_sc == "BUDYKO" and not np.isfinite(lam):
+#                 continue
+#             x = {k: float(params[b][k]) for k in cal.PARAMS[model_sc]}
+#             tasks.append((b, x, lam, result_dir, {}, da) if da is not None
+#                          else (b, sc, x, lam, result_dir, {}))
+
+#         rows = run_tasks(tasks, d, cfg, sc, fn=_safe_da if da is not None else None)
+#         df = pd.DataFrame(rows).sort_values("gauge_id")
+#         df.to_csv(os.path.join(result_dir, f"metrics_{sc}.csv"), index=False)
+#         summarize(df, sc)
+#         print(f"  results in {result_dir}", flush=True)
+
+
+
+
+
+# """
+# run_simulation.py — basin-level simulation engine (param_mode CALIBRATED,
+# "Simulation_with_BASIN_CALIB_PARAMS"), called by run_budyko_da_model.py.
+
+# Scenarios
+#     BASE       two-store model, ET = Ke * PET * min(1, S / (LP * Smax)) (HBV form)
+#     BUDYKO     two-store model, Horton Index ET (Abeshu & Li, 2021, Eq. 13),
+#                lambda per basin
+#     BUDYKO_DA  state EnKF (Moradkhani et al., 2005, Section 2; src/enkf.py) on the
+#                BUDYKO model, assimilating Budyko (Horton Index) ET computed from
+#                PET, observed baseflow (data/processed/Qb_USGS.feather) and lambda
+
+# Parameters      paths.calibrated_params, {scenario} -> BASE (BASE scenario) or
+#                 BUDYKO (BUDYKO and BUDYKO_DA); written by scripts/calibration.py --et
+# Inputs/model    shared with scripts/calibration.py (same data, warm-up, periods, KGE),
+#                 so simulations reproduce the calibration exactly.
+
+# Outputs (<result_dir>/<SCENARIO folder>/)
+#     results_<SCENARIO>_<basin>.feather   monthly P, PET, ET, Q_obs, Q_sim, Qs, Qb, R,
+#                                           Perc, S, G, dS, mass_residual
+#     metrics_<SCENARIO>.csv               KGE_cal (2001-2009), KGE_val (2010-2014),
+#                                           KGE_all and NSE_all (2001-2014), max |mass residual|
+#   BUDYKO_DA additionally: forecast (prior) ensemble mean/sd/percentiles of Q and ET,
+#   open-loop Q and ET, ET_obs, analysis S and G, DA increment, innovations;
+#   metrics for the DA forecast and the open loop, NRR of the ET ensemble.
+# """
+
+# from __future__ import annotations
+
+# import json
+# import logging
+# import os
+# import sys
+# import time
+# from multiprocessing import cpu_count, get_context
+
+# import numpy as np
+# import pandas as pd
+
+# PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+# SCRIPT_DIR = os.path.join(PROJECT_ROOT, "scripts")
+# for p in (PROJECT_ROOT, SCRIPT_DIR):
+#     if p not in sys.path:
+#         sys.path.insert(0, p)
+
+# import calibration as cal  # noqa: E402  (shared data loading, warm-up, periods, KGE)
+# from src.enkf import EnKFConfig, budyko_et_observation, nrr, run_enkf, tune_basin  # noqa: E402
+# from src.model import run_model  # noqa: E402
+
+
+# # =========================================================
+# # Scenario helpers (unchanged interface)
+# # =========================================================
+# def scenario_folder_name(scenario: str) -> str:
+#     s = str(scenario).strip().upper()
+#     return {"BASE": "BASE_MODEL", "BUDYKO": "BUDYKO_MODEL", "BUDYKO_DA": "BUDYKO_DA"}.get(s, f"{s}_SCENARIO")
+
+
+# def normalize_scenario_key(s: str) -> str:
+#     s = str(s).strip().upper()
+#     mapping = {
+#         "ALL": "ALL", "BASE": "BASE", "BASE_MODEL": "BASE", "BASE-MODEL": "BASE",
+#         "BUDYKO": "BUDYKO", "BUDYKO_MODEL": "BUDYKO", "BUDYKO-MODEL": "BUDYKO",
+#         "BUDYKO_DA": "BUDYKO_DA", "BUDYKO_DA_MODEL": "BUDYKO_DA", "BUDYKO+DA": "BUDYKO_DA",
+#         "DA": "BUDYKO_DA", "ENKF": "BUDYKO_DA", "ASSIMILATION": "BUDYKO_DA",
+#     }
+#     if s not in mapping:
+#         raise ValueError(f"Unknown scenario: {s!r}")
+#     return mapping[s]
+
+
+# def scenarios_from_cfg(cfg: dict) -> list[str]:
+#     s = normalize_scenario_key(cfg["scenario"])
+#     return ["BASE", "BUDYKO", "BUDYKO_DA"] if s == "ALL" else [s]
+
+
+# def resolve_path(template: str, scenario: str | None = None) -> str:
+#     path = template.format(scenario=scenario) if scenario else template
+#     return path if os.path.isabs(path) else os.path.join(PROJECT_ROOT, path)
+
+
+# def load_json(path: str) -> dict:
+#     if not os.path.exists(path):
+#         raise FileNotFoundError(f"Not found: {path}\nRun the corresponding calibration first.")
+#     with open(path) as f:
+#         return json.load(f)
+
+
+# # =========================================================
+# # One basin, one scenario (shared with the global engine)
+# # =========================================================
+# def nse(obs: np.ndarray, sim: np.ndarray) -> float:
+#     m = np.isfinite(obs) & np.isfinite(sim)
+#     o, s = obs[m], sim[m]
+#     if o.size < cal.MIN_VALID_MONTHS or o.var() == 0:
+#         return np.nan
+#     return 1.0 - np.sum((o - s) ** 2) / np.sum((o - o.mean()) ** 2)
+
+
+# def simulate_basin(args) -> dict | None:
+#     """args = (basin, scenario, x (param dict), lam, result_dir, extra metric fields)."""
+#     b, scenario, x, lam, result_dir, extra = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qobs = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j]
+
+#     out = cal.simulate(P, Ep, cal.make_params(x, lam), scenario)
+#     tag = scenario.lower()
+#     df = pd.DataFrame({
+#         "time": D["idx"], "P": P, "PET": Ep,
+#         f"ET_{tag}": out["E"], "Q_obs": Qobs, f"Q_{tag}": out["Q"],
+#         "Qs": out["Qs"], "Qb": out["Qb"], "R": out["R"], "Perc": out["Perc"],
+#         "S": out["S"], "G": out["G"], "dS": out["dS"], "mass_residual": out["mass_residual"],
+#     })
+#     df.to_feather(os.path.join(result_dir, f"results_{scenario}_{b}.feather"))
+
+#     q = out["Q"]
+#     eval_mask = D["cal"] | D["val"]
+#     return {"gauge_id": b, "scenario": scenario, **extra,
+#             "KGE_cal": cal.kge_2012(Qobs[D["cal"]], q[D["cal"]]),
+#             "KGE_val": cal.kge_2012(Qobs[D["val"]], q[D["val"]]),
+#             "KGE_all": cal.kge_2012(Qobs[eval_mask], q[eval_mask]),
+#             "NSE_all": nse(Qobs[eval_mask], q[eval_mask]),
+#             "max_abs_mass_residual": float(np.nanmax(np.abs(out["mass_residual"]))),
+#             "lambda": lam if scenario == "BUDYKO" else np.nan, **x}
+
+
+# def load_qb(basins: list[str], idx) -> np.ndarray:
+#     """Observed monthly baseflow (mm/month), aligned to the input months and basins."""
+#     path = os.path.join(cal.DATA_DIR, "Qb_USGS.feather")
+#     if not os.path.exists(path):
+#         raise FileNotFoundError(f"{path} not found; create it before running BUDYKO_DA.")
+#     q = pd.read_feather(path)
+#     q["Date"] = pd.to_datetime(q["Date"])
+#     q = q.set_index("Date")
+#     q.columns = q.columns.astype(str).str.zfill(8)
+#     return q.reindex(index=idx, columns=basins).to_numpy(dtype=float)
+
+
+# def warmup_states(P, Ep, p, scenario):
+#     """Initial states identical to calibration.simulate (first 12 months cycled)."""
+#     S, G = 0.5 * p.Smax, 0.0
+#     for _ in range(cal.WARMUP_CYCLES):
+#         w = run_model(P[:12], Ep[:12], p, S, G, scenario)
+#         S, G = w["S"][-1], w["G"][-1]
+#     return S, G
+
+
+# def simulate_basin_da(args) -> dict | None:
+#     """args = (basin, x, lam, result_dir, extra, da_cfg dict)."""
+#     b, x, lam, result_dir, extra, da = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qobs, Qb = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j], D["Qb"][:, j]
+#     p = cal.make_params(x, lam)
+#     cfg = EnKFConfig(**da)
+
+#     y = budyko_et_observation(Ep, Qb, lam, cfg.qb_min)
+#     S0, G0 = warmup_states(P, Ep, p, "BUDYKO")
+#     a = run_enkf(P, Ep, y, p, S0, G0, cfg, assimilate=True)
+#     o = run_enkf(P, Ep, y, p, S0, G0, cfg, assimilate=False)
+
+#     pd.DataFrame({
+#         "time": D["idx"], "P": P, "PET": Ep, "Qb_obs": Qb, "ET_obs": y, "Q_obs": Qobs,
+#         "ET_da": a["ET_f"], "ET_da_sd": a["ET_f_sd"],
+#         "Q_da": a["Q_f"], "Q_da_sd": a["Q_f_sd"], "Q_da_p05": a["Q_f_p05"], "Q_da_p95": a["Q_f_p95"],
+#         "ET_ol": o["ET_f"], "Q_ol": o["Q_f"], "Q_ol_p05": o["Q_f_p05"], "Q_ol_p95": o["Q_f_p95"],
+#         "S_a": a["S_a"], "G_a": a["G_a"], "dS_forecast": a["dS_f"],
+#         "increment": a["increment"], "bound_adjust": a["bound_adjust"],
+#         "innovation": a["innovation"], "assimilated": a["assimilated"],
+#         "mass_residual_forecast": a["mass_residual"],
+#     }).to_feather(os.path.join(result_dir, f"results_BUDYKO_DA_{b}.feather"))
+
+#     c, v = D["cal"], D["val"]
+#     ev = c | v
+#     return {"gauge_id": b, "scenario": "BUDYKO_DA", **extra, "lambda": lam,
+#             "KGE_cal": cal.kge_2012(Qobs[c], a["Q_f"][c]),
+#             "KGE_val": cal.kge_2012(Qobs[v], a["Q_f"][v]),
+#             "KGE_all": cal.kge_2012(Qobs[ev], a["Q_f"][ev]),
+#             "NSE_all": nse(Qobs[ev], a["Q_f"][ev]),
+#             "KGE_cal_openloop": cal.kge_2012(Qobs[c], o["Q_f"][c]),
+#             "KGE_val_openloop": cal.kge_2012(Qobs[v], o["Q_f"][v]),
+#             "KGE_ET_da": cal.kge_2012(y[ev], a["ET_f"][ev]),
+#             "KGE_ET_openloop": cal.kge_2012(y[ev], o["ET_f"][ev]),
+#             "NRR_ET": nrr(a["ET_f_ens"][ev], y[ev]),
+#             "n_assimilated": int(a["assimilated"][ev].sum()),
+#             "mean_abs_increment": float(np.nanmean(np.abs(a["increment"][ev]))),
+#             "mean_increment": float(np.nanmean(a["increment"][ev])),
+#             "max_abs_mass_residual": float(np.nanmax(np.abs(a["mass_residual"]))), **x}
+
+
+# # =========================================================
+# # DA tuning (da.tune: true) — Moradkhani et al. (2005), Sections 2.2-2.3
+# # =========================================================
+# def _tune_task(args):
+#     b, x, lam, base, combos = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qb = D["P"][:, j], D["Ep"][:, j], D["Qb"][:, j]
+#     p = cal.make_params(x, lam)
+#     y = budyko_et_observation(Ep, Qb, lam, base.qb_min)
+#     S0, G0 = warmup_states(P, Ep, p, "BUDYKO")
+#     return tune_basin(P, Ep, y, p, S0, G0, base, combos, D["cal"])
+
+
+# def run_da_tuning(cfg: dict, d: dict, basin_inputs: list[tuple], result_dir: str) -> None:
+#     """
+#     basin_inputs: [(basin, param dict, lambda), ...] for the training basins.
+#     Grid over da.tune_gammas x da.tune_rhos at nens = da.nens, then a sweep over
+#     da.tune_nens at the combination with median NRR closest to 1 (calibration period).
+#     """
+#     da = dict(cfg.get("da", {}))
+#     base = EnKFConfig(**{k: v for k, v in da.items() if k in EnKFConfig.__dataclass_fields__})
+#     gammas = da.get("tune_gammas", [0.01, 0.025, 0.05, 0.10, 0.15, 0.20, 0.25])
+#     rhos = da.get("tune_rhos", [0.05, 0.10, 0.15, 0.20, 0.25])
+#     nens_sweep = da.get("tune_nens", [20, 30, 40, 50, 60, 80, 100])
+#     os.makedirs(result_dir, exist_ok=True)
+#     if "Qb" not in d:
+#         d["Qb"] = load_qb(d["basins"], d["idx"])
+#     print(f"DA tuning on {len(basin_inputs)} training basins (calibration period)", flush=True)
+
+#     def collect(combos, label):
+#         tasks = [(b, x, lam, base, combos) for b, x, lam in basin_inputs]
+#         rows = [r for res in run_tasks(tasks, d, cfg, label, fn=_tune_task) for r in res]
+#         df = pd.DataFrame(rows, columns=["gamma", "rho", "nens", "NRR"])
+#         g = df.groupby(["gamma", "rho", "nens"])["NRR"]
+#         return pd.DataFrame({"NRR_median": g.median(), "NRR_q25": g.quantile(0.25),
+#                              "NRR_q75": g.quantile(0.75), "n_basins": g.count()}).reset_index()
+
+#     grid = collect([(gm, rh, base.nens) for gm in gammas for rh in rhos], "tuning grid")
+#     best = grid.iloc[(grid["NRR_median"] - 1.0).abs().argmin()]
+#     print(f"\nMedian NRR (nens = {base.nens}); rows gamma, columns rho:")
+#     print(grid.pivot(index="gamma", columns="rho", values="NRR_median").round(3).to_string())
+#     print(f"Closest to 1: gamma = {best.gamma}, rho = {best.rho}, NRR = {best.NRR_median:.3f}", flush=True)
+
+#     sweep = collect([(best.gamma, best.rho, n) for n in nens_sweep], "ensemble size")
+#     print("\nEnsemble size at the selected gamma and rho:")
+#     print(sweep[["nens", "NRR_median", "NRR_q25", "NRR_q75"]].round(3).to_string(index=False))
+#     # smallest ensemble whose median NRR is within 0.005 of the best (closest to 1)
+#     dev = (sweep["NRR_median"] - 1.0).abs()
+#     nens_best = int(sweep.loc[dev <= dev.min() + 0.005, "nens"].min())
+
+#     path = os.path.join(result_dir, "enkf_tuning_nrr.csv")
+#     pd.concat([grid.assign(stage="grid"), sweep.assign(stage="ensemble_size")]).to_csv(path, index=False)
+#     tuned = {"gamma": float(best.gamma), "rho": float(best.rho), "nens": nens_best,
+#              "NRR_median": float(sweep.loc[sweep["nens"] == nens_best, "NRR_median"].iloc[0]),
+#              "init_std_frac": base.init_std_frac}
+#     with open(os.path.join(result_dir, "da_tuned.json"), "w") as f:
+#         json.dump(tuned, f, indent=2)
+#     print(f"\nSelected: gamma = {tuned['gamma']}, rho = {tuned['rho']}, nens = {nens_best} "
+#           f"(median NRR {tuned['NRR_median']:.3f})")
+#     print(f"Saved {path}\nSaved {os.path.join(result_dir, 'da_tuned.json')} (used by the simulation step)",
+#           flush=True)
+
+
+# def run_tasks(tasks: list, d: dict, cfg: dict, desc: str, fn=None) -> list[dict]:
+#     par = cfg.get("parallel", {})
+#     workers = int(par.get("max_workers", -1))
+#     workers = max(1, cpu_count() - 1) if workers <= 0 else workers
+#     cal.init_worker(d)
+#     rows, t = [], time.time()
+#     if bool(par.get("enabled", True)) and workers > 1:
+#         with get_context("spawn").Pool(workers, initializer=cal.init_worker, initargs=(d,)) as pool:
+#             for n, r in enumerate(pool.imap_unordered(fn or _safe, tasks), 1):
+#                 if r is not None:
+#                     rows.append(r)
+#                 if n % 50 == 0 or n == len(tasks):
+#                     print(f"  {desc}: {n}/{len(tasks)} ({time.time() - t:.0f} s)", flush=True)
+#     else:
+#         for n, task in enumerate(tasks, 1):
+#             r = (fn or _safe)(task)
+#             if r is not None:
+#                 rows.append(r)
+#     return rows
+
+
+# def _safe(task):
+#     try:
+#         return simulate_basin(task)
+#     except Exception as exc:  # keep the run going, report the basin
+#         logging.error(f"Basin {task[0]} ({task[1]}) failed: {exc}")
+#         return None
+
+
+# def _safe_da(task):
+#     try:
+#         return simulate_basin_da(task)
+#     except Exception as exc:
+#         logging.error(f"Basin {task[0]} (BUDYKO_DA) failed: {exc}")
+#         return None
+
+
+# def summarize(df: pd.DataFrame, label: str) -> None:
+#     print(f"  {label}: n = {len(df)} | median KGE cal {df['KGE_cal'].median():.3f}, "
+#           f"val {df['KGE_val'].median():.3f} | KGE_val >= 0.5: {(df['KGE_val'] >= 0.5).mean():.3f} | "
+#           f"max |mass residual| {df['max_abs_mass_residual'].max():.2e} mm", flush=True)
+#     if "NRR_ET" in df:
+#         print(f"  {label}: open loop median KGE cal {df['KGE_cal_openloop'].median():.3f}, "
+#               f"val {df['KGE_val_openloop'].median():.3f} | median NRR(ET) {df['NRR_ET'].median():.3f} | "
+#               f"median |increment| {df['mean_abs_increment'].median():.2f} mm/month", flush=True)
+
+
+# def apply_tuned_da(cfg: dict, base_result_dir: str) -> None:
+#     """If da.use_tuned is true and DA_TUNING/da_tuned.json exists, use its gamma, rho, nens."""
+#     da = cfg.setdefault("da", {})
+#     path = os.path.join(base_result_dir, "DA_TUNING", "da_tuned.json")
+#     if da.get("use_tuned", True) and os.path.exists(path):
+#         with open(path) as f:
+#             t = json.load(f)
+#         da.update({k: t[k] for k in ("gamma", "rho", "nens") if k in t})
+#         print(f"DA settings from {path}: gamma = {da['gamma']}, rho = {da['rho']}, nens = {da['nens']}",
+#               flush=True)
+#     elif da.get("enabled", True):
+#         print(f"DA settings from config.yaml: gamma = {da.get('gamma')}, rho = {da.get('rho')}, "
+#               f"nens = {da.get('nens')}", flush=True)
+
+
+# def training_basins(cfg: dict) -> list[str]:
+#     s = load_json(resolve_path(cfg["paths"].get("basin_split_file", "SCE_global_params/basin_split.json")))
+#     return sorted(b.zfill(8) for b in s["train_basins"])
+
+
+# def da_settings(cfg: dict) -> dict | None:
+#     """EnKFConfig fields from config.yaml (da block); None if DA is disabled."""
+#     da = dict(cfg.get("da", {}))
+#     if not da.pop("enabled", True):
+#         print("  BUDYKO_DA skipped: da.enabled is false.", flush=True)
+#         return None
+#     fields = EnKFConfig.__dataclass_fields__
+#     return {k: v for k, v in da.items() if k in fields}
+
+
+# # =========================================================
+# # Main entry point (called by run_budyko_da_model.py)
+# # =========================================================
+# def run_simulations_from_config(cfg: dict) -> None:
+#     paths = cfg["paths"]
+#     base_result_dir = resolve_path(paths["result_dir"])
+#     d = cal.load_inputs()
+#     lam_basin = {k.zfill(8): float(v) for k, v in
+#                  load_json(resolve_path(paths.get("basin_lambda", os.path.relpath(cal.LAMBDA_FILE, PROJECT_ROOT)))).items()}
+
+#     subset = cfg.get("basins", {}).get("subset")
+#     basins = [b for b in (subset or d["basins"]) if b in d["col"]]
+
+#     if cfg.get("da", {}).get("tune", False):
+#         params = {k.zfill(8): v for k, v in load_json(resolve_path(paths["calibrated_params"], "BUDYKO")).items()}
+#         inputs = [(b, {k: float(params[b][k]) for k in cal.PARAMS["BUDYKO"]}, lam_basin[b])
+#                   for b in training_basins(cfg) if b in d["col"] and b in params and b in lam_basin]
+#         run_da_tuning(cfg, d, inputs, os.path.join(base_result_dir, "DA_TUNING"))
+#         return
+#     apply_tuned_da(cfg, base_result_dir)
+
+#     for sc in scenarios_from_cfg(cfg):
+#         print(f"\nScenario {sc}", flush=True)
+#         model_sc = "BUDYKO" if sc == "BUDYKO_DA" else sc
+#         da = da_settings(cfg) if sc == "BUDYKO_DA" else None
+#         if sc == "BUDYKO_DA" and da is None:
+#             continue
+#         if sc == "BUDYKO_DA" and "Qb" not in d:
+#             d["Qb"] = load_qb(d["basins"], d["idx"])
+
+#         params = {k.zfill(8): v for k, v in load_json(resolve_path(paths["calibrated_params"], model_sc)).items()}
+#         result_dir = os.path.join(base_result_dir, scenario_folder_name(sc))
+#         os.makedirs(result_dir, exist_ok=True)
+
+#         tasks = []
+#         for b in basins:
+#             if b not in params:
+#                 continue
+#             lam = lam_basin.get(b, np.nan) if model_sc == "BUDYKO" else np.nan
+#             if model_sc == "BUDYKO" and not np.isfinite(lam):
+#                 continue
+#             x = {k: float(params[b][k]) for k in cal.PARAMS[model_sc]}
+#             tasks.append((b, x, lam, result_dir, {}, da) if da is not None
+#                          else (b, sc, x, lam, result_dir, {}))
+
+#         rows = run_tasks(tasks, d, cfg, sc, fn=_safe_da if da is not None else None)
+#         df = pd.DataFrame(rows).sort_values("gauge_id")
+#         df.to_csv(os.path.join(result_dir, f"metrics_{sc}.csv"), index=False)
+#         summarize(df, sc)
+#         print(f"  results in {result_dir}", flush=True)
+
+
+
+
+
+
+
+
+# """
+# run_simulation.py — basin-level simulation engine (param_mode CALIBRATED,
+# "Simulation_with_BASIN_CALIB_PARAMS"), called by run.py.
+
+# Scenarios
+#     BASE       two-store model, ET = Ke * PET * min(1, S / (LP * Smax)) (HBV form)
+#     BUDYKO     two-store model, Horton Index ET (Abeshu & Li, 2021, Eq. 13),
+#                lambda per basin
+#     BUDYKO_DA  state EnKF (Moradkhani et al., 2005, Section 2; src/enkf.py) on the
+#                BUDYKO model, assimilating Budyko (Horton Index) ET computed from
+#                PET, observed baseflow (data/processed/Qb_USGS.feather) and lambda
+
+# Parameters      paths.calibrated_params with {scenario} -> BASE / BUDYKO
+#                 (written by scripts/calibration.py)
+# Inputs/model    shared with scripts/calibration.py (same data, warm-up, periods, KGE),
+#                 so simulations reproduce the calibration exactly.
+
+# Outputs (<result_dir>/<SCENARIO folder>/)
+#     results_<SCENARIO>_<basin>.feather   monthly P, PET, ET, Q_obs, Q_sim, Qs, Qb, R,
+#                                           Perc, S, G, dS, mass_residual
+#     metrics_<SCENARIO>.csv               KGE_cal (2001-2009), KGE_val (2010-2014),
+#                                           KGE_all and NSE_all (2001-2014), max |mass residual|
+#   BUDYKO_DA additionally: forecast (prior) ensemble mean/sd/percentiles of Q and ET,
+#   open-loop Q and ET, ET_obs, analysis S and G, DA increment, innovations;
+#   metrics for the DA forecast and the open loop, NRR of the ET ensemble.
+# """
+
+# from __future__ import annotations
+
+# import json
+# import logging
+# import os
+# import sys
+# import time
+# from multiprocessing import cpu_count, get_context
+
+# import numpy as np
+# import pandas as pd
+
+# PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+# SCRIPT_DIR = os.path.join(PROJECT_ROOT, "scripts")
+# for p in (PROJECT_ROOT, SCRIPT_DIR):
+#     if p not in sys.path:
+#         sys.path.insert(0, p)
+
+# import calibration as cal  # noqa: E402  (shared data loading, warm-up, periods, KGE)
+# from src.enkf import EnKFConfig, budyko_et_observation, nrr, run_enkf, tune_basin  # noqa: E402
+# from src.model import run_model  # noqa: E402
+
+
+# # =========================================================
+# # Scenario helpers (unchanged interface)
+# # =========================================================
+# def scenario_folder_name(scenario: str) -> str:
+#     s = str(scenario).strip().upper()
+#     return {"BASE": "BASE_MODEL", "BUDYKO": "BUDYKO_MODEL", "BUDYKO_DA": "BUDYKO_DA"}.get(s, f"{s}_SCENARIO")
+
+
+# def normalize_scenario_key(s: str) -> str:
+#     s = str(s).strip().upper()
+#     mapping = {
+#         "ALL": "ALL", "BASE": "BASE", "BASE_MODEL": "BASE", "BASE-MODEL": "BASE",
+#         "BUDYKO": "BUDYKO", "BUDYKO_MODEL": "BUDYKO", "BUDYKO-MODEL": "BUDYKO",
+#         "BUDYKO_DA": "BUDYKO_DA", "BUDYKO_DA_MODEL": "BUDYKO_DA", "BUDYKO+DA": "BUDYKO_DA",
+#         "DA": "BUDYKO_DA", "ENKF": "BUDYKO_DA", "ASSIMILATION": "BUDYKO_DA",
+#     }
+#     if s not in mapping:
+#         raise ValueError(f"Unknown scenario: {s!r}")
+#     return mapping[s]
+
+
+# def scenarios_from_cfg(cfg: dict) -> list[str]:
+#     s = normalize_scenario_key(cfg["scenario"])
+#     return ["BASE", "BUDYKO", "BUDYKO_DA"] if s == "ALL" else [s]
+
+
+# def resolve_path(template: str, scenario: str | None = None) -> str:
+#     path = template.format(scenario=scenario) if scenario else template
+#     return path if os.path.isabs(path) else os.path.join(PROJECT_ROOT, path)
+
+
+# def load_json(path: str) -> dict:
+#     if not os.path.exists(path):
+#         raise FileNotFoundError(f"Not found: {path}\nRun the corresponding calibration first.")
+#     with open(path) as f:
+#         return json.load(f)
+
+
+# # =========================================================
+# # One basin, one scenario (shared with the global engine)
+# # =========================================================
+# def nse(obs: np.ndarray, sim: np.ndarray) -> float:
+#     m = np.isfinite(obs) & np.isfinite(sim)
+#     o, s = obs[m], sim[m]
+#     if o.size < cal.MIN_VALID_MONTHS or o.var() == 0:
+#         return np.nan
+#     return 1.0 - np.sum((o - s) ** 2) / np.sum((o - o.mean()) ** 2)
+
+
+# def simulate_basin(args) -> dict | None:
+#     """args = (basin, scenario, x (param dict), lam, result_dir, extra metric fields)."""
+#     b, scenario, x, lam, result_dir, extra = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qobs = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j]
+
+#     out = cal.simulate(P, Ep, cal.make_params(x, lam), scenario)
+#     tag = scenario.lower()
+#     df = pd.DataFrame({
+#         "time": D["idx"], "P": P, "PET": Ep,
+#         f"ET_{tag}": out["E"], "Q_obs": Qobs, f"Q_{tag}": out["Q"],
+#         "Qs": out["Qs"], "Qb": out["Qb"], "R": out["R"], "Perc": out["Perc"],
+#         "S": out["S"], "G": out["G"], "dS": out["dS"], "mass_residual": out["mass_residual"],
+#     })
+#     df.to_feather(os.path.join(result_dir, f"results_{scenario}_{b}.feather"))
+
+#     q = out["Q"]
+#     eval_mask = D["cal"] | D["val"]
+#     return {"gauge_id": b, "scenario": scenario, **extra,
+#             "KGE_cal": cal.kge_2012(Qobs[D["cal"]], q[D["cal"]]),
+#             "KGE_val": cal.kge_2012(Qobs[D["val"]], q[D["val"]]),
+#             "KGE_all": cal.kge_2012(Qobs[eval_mask], q[eval_mask]),
+#             "NSE_all": nse(Qobs[eval_mask], q[eval_mask]),
+#             "max_abs_mass_residual": float(np.nanmax(np.abs(out["mass_residual"]))),
+#             "lambda": lam if scenario == "BUDYKO" else np.nan, **x}
+
+
+# def load_qb(basins: list[str], idx) -> np.ndarray:
+#     """Observed monthly baseflow (mm/month), aligned to the input months and basins."""
+#     path = os.path.join(cal.DATA_DIR, "Qb_USGS.feather")
+#     if not os.path.exists(path):
+#         raise FileNotFoundError(f"{path} not found; create it before running BUDYKO_DA.")
+#     q = pd.read_feather(path)
+#     q["Date"] = pd.to_datetime(q["Date"])
+#     q = q.set_index("Date")
+#     q.columns = q.columns.astype(str).str.zfill(8)
+#     return q.reindex(index=idx, columns=basins).to_numpy(dtype=float)
+
+
+# def warmup_states(P, Ep, p, scenario):
+#     """Initial states identical to calibration.simulate (first 12 months cycled)."""
+#     S, G = 0.5 * p.Smax, 0.0
+#     for _ in range(cal.WARMUP_CYCLES):
+#         w = run_model(P[:12], Ep[:12], p, S, G, scenario)
+#         S, G = w["S"][-1], w["G"][-1]
+#     return S, G
+
+
+# def simulate_basin_da(args) -> dict | None:
+#     """args = (basin, x, lam, result_dir, extra, da_cfg dict)."""
+#     b, x, lam, result_dir, extra, da = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qobs, Qb = D["P"][:, j], D["Ep"][:, j], D["Q"][:, j], D["Qb"][:, j]
+#     p = cal.make_params(x, lam)
+#     cfg = EnKFConfig(**da)
+
+#     y = budyko_et_observation(Ep, Qb, lam, cfg.qb_min)
+#     S0, G0 = warmup_states(P, Ep, p, "BUDYKO")
+#     a = run_enkf(P, Ep, y, p, S0, G0, cfg, assimilate=True)
+#     o = run_enkf(P, Ep, y, p, S0, G0, cfg, assimilate=False)
+
+#     pd.DataFrame({
+#         "time": D["idx"], "P": P, "PET": Ep, "Qb_obs": Qb, "ET_obs": y, "Q_obs": Qobs,
+#         "ET_da": a["ET_f"], "ET_da_sd": a["ET_f_sd"],
+#         "Q_da": a["Q_f"], "Q_da_sd": a["Q_f_sd"], "Q_da_p05": a["Q_f_p05"], "Q_da_p95": a["Q_f_p95"],
+#         "ET_ol": o["ET_f"], "Q_ol": o["Q_f"], "Q_ol_p05": o["Q_f_p05"], "Q_ol_p95": o["Q_f_p95"],
+#         "S_a": a["S_a"], "G_a": a["G_a"], "dS_forecast": a["dS_f"],
+#         "increment": a["increment"], "bound_adjust": a["bound_adjust"],
+#         "innovation": a["innovation"], "assimilated": a["assimilated"],
+#         "mass_residual_forecast": a["mass_residual"],
+#     }).to_feather(os.path.join(result_dir, f"results_BUDYKO_DA_{b}.feather"))
+
+#     c, v = D["cal"], D["val"]
+#     ev = c | v
+#     return {"gauge_id": b, "scenario": "BUDYKO_DA", **extra, "lambda": lam,
+#             "KGE_cal": cal.kge_2012(Qobs[c], a["Q_f"][c]),
+#             "KGE_val": cal.kge_2012(Qobs[v], a["Q_f"][v]),
+#             "KGE_all": cal.kge_2012(Qobs[ev], a["Q_f"][ev]),
+#             "NSE_all": nse(Qobs[ev], a["Q_f"][ev]),
+#             "KGE_cal_openloop": cal.kge_2012(Qobs[c], o["Q_f"][c]),
+#             "KGE_val_openloop": cal.kge_2012(Qobs[v], o["Q_f"][v]),
+#             "KGE_ET_da": cal.kge_2012(y[ev], a["ET_f"][ev]),
+#             "KGE_ET_openloop": cal.kge_2012(y[ev], o["ET_f"][ev]),
+#             "NRR_ET": nrr(a["ET_f_ens"][ev], y[ev]),
+#             "n_assimilated": int(a["assimilated"][ev].sum()),
+#             "mean_abs_increment": float(np.nanmean(np.abs(a["increment"][ev]))),
+#             "mean_increment": float(np.nanmean(a["increment"][ev])),
+#             "max_abs_mass_residual": float(np.nanmax(np.abs(a["mass_residual"]))), **x}
+
+
+# # =========================================================
+# # DA tuning (da.tune: true) — Moradkhani et al. (2005), Sections 2.2-2.3
+# # =========================================================
+# def _tune_task(args):
+#     b, x, lam, base, combos = args
+#     D = cal._D
+#     j = D["col"][b]
+#     P, Ep, Qb = D["P"][:, j], D["Ep"][:, j], D["Qb"][:, j]
+#     p = cal.make_params(x, lam)
+#     y = budyko_et_observation(Ep, Qb, lam, base.qb_min)
+#     S0, G0 = warmup_states(P, Ep, p, "BUDYKO")
+#     return tune_basin(P, Ep, y, p, S0, G0, base, combos, D["cal"])
+
+
+# def run_da_tuning(cfg: dict, d: dict, basin_inputs: list[tuple], result_dir: str) -> None:
+#     """
+#     basin_inputs: [(basin, param dict, lambda), ...] for the training basins.
+#     Grid over da.tune_gammas x da.tune_rhos at nens = da.nens, then a sweep over
+#     da.tune_nens at the combination with median NRR closest to 1 (calibration period).
+#     """
+#     da = dict(cfg.get("da", {}))
+#     base = EnKFConfig(**{k: v for k, v in da.items() if k in EnKFConfig.__dataclass_fields__})
+#     gammas = da.get("tune_gammas", [0.01, 0.025, 0.05, 0.10, 0.15, 0.20, 0.25])
+#     rhos = da.get("tune_rhos", [0.05, 0.10, 0.15, 0.20, 0.25])
+#     nens_sweep = da.get("tune_nens", [20, 30, 40, 50, 60, 80, 100])
+#     os.makedirs(result_dir, exist_ok=True)
+#     if "Qb" not in d:
+#         d["Qb"] = load_qb(d["basins"], d["idx"])
+#     print(f"DA tuning on {len(basin_inputs)} training basins (calibration period)", flush=True)
+
+#     def collect(combos, label):
+#         tasks = [(b, x, lam, base, combos) for b, x, lam in basin_inputs]
+#         rows = [r for res in run_tasks(tasks, d, cfg, label, fn=_tune_task) for r in res]
+#         df = pd.DataFrame(rows, columns=["gamma", "rho", "nens", "NRR"])
+#         g = df.groupby(["gamma", "rho", "nens"])["NRR"]
+#         return pd.DataFrame({"NRR_median": g.median(), "NRR_q25": g.quantile(0.25),
+#                              "NRR_q75": g.quantile(0.75), "n_basins": g.count()}).reset_index()
+
+#     grid = collect([(gm, rh, base.nens) for gm in gammas for rh in rhos], "tuning grid")
+#     best = grid.iloc[(grid["NRR_median"] - 1.0).abs().argmin()]
+#     print(f"\nMedian NRR (nens = {base.nens}); rows gamma, columns rho:")
+#     print(grid.pivot(index="gamma", columns="rho", values="NRR_median").round(3).to_string())
+#     print(f"Closest to 1: gamma = {best.gamma}, rho = {best.rho}, NRR = {best.NRR_median:.3f}", flush=True)
+
+#     sweep = collect([(best.gamma, best.rho, n) for n in nens_sweep], "ensemble size")
+#     print("\nEnsemble size at the selected gamma and rho:")
+#     print(sweep[["nens", "NRR_median", "NRR_q25", "NRR_q75"]].round(3).to_string(index=False))
+
+#     path = os.path.join(result_dir, "enkf_tuning_nrr.csv")
+#     pd.concat([grid.assign(stage="grid"), sweep.assign(stage="ensemble_size")]).to_csv(path, index=False)
+#     print(f"\nSaved {path}\nSet da.gamma, da.rho, da.nens in config.yaml and da.tune: false to run the DA.",
+#           flush=True)
+
+
+# def run_tasks(tasks: list, d: dict, cfg: dict, desc: str, fn=None) -> list[dict]:
+#     par = cfg.get("parallel", {})
+#     workers = int(par.get("max_workers", -1))
+#     workers = max(1, cpu_count() - 1) if workers <= 0 else workers
+#     cal.init_worker(d)
+#     rows, t = [], time.time()
+#     if bool(par.get("enabled", True)) and workers > 1:
+#         with get_context("spawn").Pool(workers, initializer=cal.init_worker, initargs=(d,)) as pool:
+#             for n, r in enumerate(pool.imap_unordered(fn or _safe, tasks), 1):
+#                 if r is not None:
+#                     rows.append(r)
+#                 if n % 50 == 0 or n == len(tasks):
+#                     print(f"  {desc}: {n}/{len(tasks)} ({time.time() - t:.0f} s)", flush=True)
+#     else:
+#         for n, task in enumerate(tasks, 1):
+#             r = (fn or _safe)(task)
+#             if r is not None:
+#                 rows.append(r)
+#     return rows
+
+
+# def _safe(task):
+#     try:
+#         return simulate_basin(task)
+#     except Exception as exc:  # keep the run going, report the basin
+#         logging.error(f"Basin {task[0]} ({task[1]}) failed: {exc}")
+#         return None
+
+
+# def _safe_da(task):
+#     try:
+#         return simulate_basin_da(task)
+#     except Exception as exc:
+#         logging.error(f"Basin {task[0]} (BUDYKO_DA) failed: {exc}")
+#         return None
+
+
+# def summarize(df: pd.DataFrame, label: str) -> None:
+#     print(f"  {label}: n = {len(df)} | median KGE cal {df['KGE_cal'].median():.3f}, "
+#           f"val {df['KGE_val'].median():.3f} | KGE_val >= 0.5: {(df['KGE_val'] >= 0.5).mean():.3f} | "
+#           f"max |mass residual| {df['max_abs_mass_residual'].max():.2e} mm", flush=True)
+#     if "NRR_ET" in df:
+#         print(f"  {label}: open loop median KGE cal {df['KGE_cal_openloop'].median():.3f}, "
+#               f"val {df['KGE_val_openloop'].median():.3f} | median NRR(ET) {df['NRR_ET'].median():.3f} | "
+#               f"median |increment| {df['mean_abs_increment'].median():.2f} mm/month", flush=True)
+
+
+# def training_basins(cfg: dict) -> list[str]:
+#     s = load_json(resolve_path(cfg["paths"].get("basin_split_file", "SCE_global_params/basin_split.json")))
+#     return sorted(b.zfill(8) for b in s["train_basins"])
+
+
+# def da_settings(cfg: dict) -> dict | None:
+#     """EnKFConfig fields from config.yaml (da block); None if DA is disabled."""
+#     da = dict(cfg.get("da", {}))
+#     if not da.pop("enabled", True):
+#         print("  BUDYKO_DA skipped: da.enabled is false.", flush=True)
+#         return None
+#     fields = EnKFConfig.__dataclass_fields__
+#     return {k: v for k, v in da.items() if k in fields}
+
+
+# # =========================================================
+# # Main entry point (called by run.py)
+# # =========================================================
+# def run_simulations_from_config(cfg: dict) -> None:
+#     paths = cfg["paths"]
+#     base_result_dir = resolve_path(paths["result_dir"])
+#     d = cal.load_inputs()
+#     lam_basin = {k.zfill(8): float(v) for k, v in
+#                  load_json(resolve_path(paths.get("basin_lambda", os.path.relpath(cal.LAMBDA_FILE, PROJECT_ROOT)))).items()}
+
+#     subset = cfg.get("basins", {}).get("subset")
+#     basins = [b for b in (subset or d["basins"]) if b in d["col"]]
+
+#     if cfg.get("da", {}).get("tune", False):
+#         params = {k.zfill(8): v for k, v in load_json(resolve_path(paths["calibrated_params"])).items()}
+#         inputs = [(b, {k: float(params[b][k]) for k in cal.PARAMS["BUDYKO"]}, lam_basin[b])
+#                   for b in training_basins(cfg) if b in d["col"] and b in params and b in lam_basin]
+#         run_da_tuning(cfg, d, inputs, os.path.join(base_result_dir, "DA_TUNING"))
+#         return
+
+#     for sc in scenarios_from_cfg(cfg):
+#         print(f"\nScenario {sc}", flush=True)
+#         model_sc = "BUDYKO" if sc == "BUDYKO_DA" else sc
+#         da = da_settings(cfg) if sc == "BUDYKO_DA" else None
+#         if sc == "BUDYKO_DA" and da is None:
+#             continue
+#         if sc == "BUDYKO_DA" and "Qb" not in d:
+#             d["Qb"] = load_qb(d["basins"], d["idx"])
+
+#         params = {k.zfill(8): v for k, v in load_json(resolve_path(paths["calibrated_params"])).items()}
+#         result_dir = os.path.join(base_result_dir, scenario_folder_name(sc))
+#         os.makedirs(result_dir, exist_ok=True)
+
+#         tasks = []
+#         for b in basins:
+#             if b not in params:
+#                 continue
+#             lam = lam_basin.get(b, np.nan) if model_sc == "BUDYKO" else np.nan
+#             if model_sc == "BUDYKO" and not np.isfinite(lam):
+#                 continue
+#             x = {k: float(params[b][k]) for k in cal.PARAMS[model_sc]}
+#             tasks.append((b, x, lam, result_dir, {}, da) if da is not None
+#                          else (b, sc, x, lam, result_dir, {}))
+
+#         rows = run_tasks(tasks, d, cfg, sc, fn=_safe_da if da is not None else None)
+#         df = pd.DataFrame(rows).sort_values("gauge_id")
+#         df.to_csv(os.path.join(result_dir, f"metrics_{sc}.csv"), index=False)
+#         summarize(df, sc)
+#         print(f"  results in {result_dir}", flush=True)
+
+
+
+
+
+
+
 
 
