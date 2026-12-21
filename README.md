@@ -6,10 +6,10 @@ parsimonious hydrologic model (PHM) run under three ET scenarios:
 | Scenario | Evapotranspiration |
 |---|---|
 | `BASE` | PET scaling with soil-moisture control |
-| `BUDYKO` | Horton Index (Budyko-type) ET of Abeshu & Li (2021), coupled to the PHM baseflow |
-| `BUDYKO_DA` | `BASE` ensemble whose soil water is updated each month by an ensemble Kalman filter (EnKF) that assimilates the `BUDYKO` ET |
+| `BUDYKO` | Horton Index (Budyko-type) ET of Abeshu & Li (2021) with a seasonal λ, coupled to the PHM baseflow |
+| `BUDYKO_DA` | `BASE` ensemble whose soil and groundwater stores are updated each month by an ensemble Kalman filter (EnKF) that assimilates the `BUDYKO` ET |
 
-All three scenarios use the same PHM, the same forcing and the same parameters. They differ only in
+All three scenarios use the same PHM, the same forcing and the same PHM parameters. They differ only in
 how ET is computed, so differences in streamflow are attributable to the ET formulation.
 
 ---
@@ -48,7 +48,7 @@ The water balance $P - ET - Q - \Delta S - \Delta G = 0$ closes exactly in every
 | $K_b$ | Baseflow fraction (month⁻¹) | 0.001–0.99 |
 | $C_{qq}$ | Quickflow fraction of saturation excess | 0–1 |
 | $k_e$ | PET scaling factor (`BASE`) | 0–1 |
-| $\lambda$ | Horton Index parameter (`BUDYKO`) | 0.1–1 |
+| $\lambda_s$ | Seasonal Horton Index parameter (`BUDYKO`), $s$ = DJF, MAM, JJA, SON | 0.1–1 |
 
 ### 1.2 ET formulations
 
@@ -62,17 +62,18 @@ $$
 leaving the catchment as ET and baseflow:
 
 $$
-ET = HI\!\left(\frac{PET}{ET + Q_b};\,\lambda\right)\,(ET + Q_b), \qquad
+ET = HI\,(ET + Q_b), \qquad
 Q_b = K_b\left[G + K_{perc}\,(S_2 - ET)\right]
 $$
 
 $$
-HI(y;\lambda) = \frac{2y}{(1+y) + \sqrt{(1+y)^2 - 4\,\lambda(2-\lambda)\,y}}
+HI = \frac{2\,EAI}{(1+EAI) + \sqrt{(1+EAI)^2 - 4\,\lambda(2-\lambda)\,EAI}}, \qquad
+EAI = \frac{PET}{ET + Q_b}, \qquad \lambda = \lambda_{s(t)}
 $$
 
-$ET$ appears on both sides, because $Q_b$ depends on $ET$ within the month. The equation is solved
-each month with Brent's method on $[0, \min(S_2, PET)]$. The residual is strictly decreasing in
-$ET$, so the root is unique.
+where $\lambda_{s(t)}$ is the λ of the season that contains month $t$. $ET$ appears on both sides,
+because $Q_b$ depends on $ET$ within the month. The equation is solved each month with Brent's
+method on $[0, \min(S_2, PET)]$. The residual is strictly decreasing in $ET$, so the root is unique.
 
 **Data assimilation.** Described in Section 3.
 
@@ -82,18 +83,18 @@ $ET$, so the root is unique.
 
 Parameters are estimated in two stages and then held fixed in all scenarios.
 
-### 2.1 Horton Index parameter λ
+### 2.1 Seasonal Horton Index parameter λ
 
-$\lambda$ is fitted per basin to Eq. 13 of Abeshu & Li (2021), with
-$HI = E/(E + Q_b)$ and $EAI = E_p/(E + Q_b)$:
+$\lambda_s$ is fitted per basin and per season (DJF, MAM, JJA, SON) to Eq. 13 of Abeshu & Li
+(2021), with $HI = E/(E + Q_b)$ and $EAI = E_p/(E + Q_b)$:
 
 - $E$ and $E_p$ are CAMELS SAC-SMA ET and PET.
 - $Q_b$ is baseflow separated from daily USGS streamflow with the one-parameter recursive digital
   filter (Lyne & Hollick, 1979; Nathan & McMahon, 1990; α = 0.925, 3 passes, 30-day reflection,
   Ladson et al., 2013), as in Abeshu & Li (2021).
-- The objective is KGE (Gupta et al., 2009) between observed and Eq. 13 HI over 2001–2009,
-  optimized by SCE-UA on $[0.1, 1]$. A 0.001 grid over the same range is also evaluated, and the
-  $\lambda$ with the higher KGE is kept.
+- The objective is KGE (Gupta et al., 2009) between observed and Eq. 13 HI over the months of
+  season $s$ in 2001–2009, optimized by SCE-UA on $[0.1, 1]$. A 0.001 grid over the same range is
+  also evaluated, and the $\lambda_s$ with the higher KGE is kept.
 
 ### 2.2 PHM parameters (Channel 1)
 
@@ -111,17 +112,18 @@ $ET = \min(ET_{SAC\text{-}SMA}, S_2)$.
    2001–2009 and limited to $[0, 1]$.
 
 All calibration targets are SAC-SMA outputs. USGS streamflow is used only for evaluation; USGS
-baseflow is used only to fit $\lambda$.
+baseflow is used only to fit $\lambda_s$.
 
 ### 2.3 Calibration modes
 
 | Mode | Parameters | λ | Evaluated basins |
 |---|---|---|---|
-| Basin-level | One set per basin | Own λ | All 671 |
-| Global | One common set calibrated on 470 training basins (mean KGE) | Training basins: own λ; test basins: median λ of the training basins | 201 test basins |
+| Basin-level | One set per basin | Own seasonal λ | All 671 |
+| Global | One common set calibrated on 470 training basins (mean KGE) | Training basins: own seasonal λ; test basins: median of the training basins for each season | 201 test basins |
 
-The training/test split is stored in `SCE_global_params/basin_split.json`. No data from a test
-basin is used to estimate parameters, $\lambda$ or DA settings.
+The 470/201 training/test split is made within 11 ecoregion groups and is stored in
+`SCE_global_params/basin_split.json`. No data from a test basin is used to estimate parameters,
+$\lambda_s$ or DA settings.
 
 ---
 
@@ -134,7 +136,8 @@ observations (Burgers et al., 1998). The model parameters are fixed (Section 2).
   $u_i = u\,(1 + \gamma\,z_i)$.
 - **Observation.** $ET_B$, the monthly ET of the deterministic `BUDYKO` run of the same basin,
   with error standard deviation $\rho \cdot ET_B$.
-- **Updated state.** $S_2$, the soil water from which ET is computed at Step 3.
+- **Updated states.** $S_2$, the soil water from which ET is computed at Step 3, and $G$, which
+  receives the opposite change so that total storage is conserved.
 
 Each month, for member $i$:
 
@@ -158,10 +161,17 @@ Each month, for member $i$:
 5. Steps 3–6 are recomputed from $S_{2,i}^{+}$. The ensemble means of $ET$ and $Q$ are the DA
    output for the month.
 
+ET is not replaced by $ET_B$; it changes only through the updated $S_2$.
+
 The **open loop** is the same perturbed ensemble without updates. It is the reference for the DA.
 
 **DA settings.** $\gamma$, $\rho$ and $n$ are chosen on the training basins over 2001–2009 so that
 the normalized RMSE ratio of the ET ensemble (NRR; Moradkhani et al., 2005) is closest to 1.
+
+| Mode | $\gamma$ | $\rho$ | $n$ |
+|---|---|---|---|
+| Basin-level | 0.15 | 0.25 | 40 |
+| Global | 0.20 | 0.25 | 20 |
 
 **Switch.** `da.transfer` in `config.yaml` selects the update:
 - `true` (default): constrained update, as described above.
@@ -185,6 +195,9 @@ the mean absolute update.
 ---
 
 ## 5. Data
+
+`data/input_data/`, `data/processed/` and `Simulation_results/` are not included in this repository
+because of their size. They are rebuilt by the workflow (Section 7) from the daily sources below.
 
 Monthly series in `data/processed/` (mm/month, 2000–2014; a `Date` column plus one column per
 8-digit gauge ID):
@@ -210,7 +223,7 @@ Daily sources:
 
 ```
 conda activate BUDYKO-dev        # Python 3.10
-pip install numpy pandas scipy spotpy pyyaml pyarrow geopandas requests
+pip install numpy pandas scipy spotpy pyyaml pyarrow geopandas requests matplotlib
 ```
 
 ---
@@ -227,7 +240,7 @@ python -u run_budyko_da_model.py --baseflow true --lambda true --phm true --tune
 | Step | Flag | Script | Output |
 |---|---|---|---|
 | 1 | `--baseflow` | `data/baseflow_extractor.py` | `data/processed/Q_SACSMA.feather`, `Qb_SACSMA.feather` |
-| 1b | `--lambda` | `scripts/calibrate_hi_lambda.py` | `SCE_HI_params/HI_lambda_calibrated_SACSMA.json` |
+| 1b | `--lambda` | `scripts/calibrate_hi_lambda.py` | `SCE_HI_params/HI_lambda_calibrated_SACSMA_seasonal.json`, `HI_lambda_calibrated_SACSMA.csv` |
 | 2 | `--phm` | `scripts/calibration.py`, `scripts/calibration_global.py` | `SCE_cal_params/final_calibrated_params_PHM.json`, `SCE_global_params/global_calibrated_params_PHM.json` |
 | 3 | `--tune` | DA settings (NRR, training basins) | `Simulation_results/<mode>/DA_TUNING/da_tuned.json` |
 | 4 | `--simulate` | `scripts/run_simulation.py`, `scripts/run_simulation_uncalib_global.py` | `Simulation_results/` |
@@ -237,16 +250,17 @@ Other options:
   mode only.
 - `--dry-run`: print the plan (steps and whether their files exist) without running.
 
+On the cluster, `run_pipeline.sbatch` submits the same workflow as a batch job.
+
 Settings (paths, scenario, global target group, DA options) are in `config.yaml`. Keep
-`SCE_global_params/basin_split.json` to reproduce the same training/test split; if it is missing,
-a new 70/30 split (seed 42) is created.
+`SCE_global_params/basin_split.json` to reproduce the same training/test split.
 
 ---
 
 ## 8. Outputs
 
 ```
-SCE_HI_params/                     λ per basin
+SCE_HI_params/                     seasonal λ per basin
 SCE_cal_params/                    basin-level PHM parameters (Smax, Kperc, Kb, Cqq, Ke) and channel-1 KGE
 SCE_global_params/                 global parameters, basin split, training-basin metrics
 Simulation_results/
@@ -268,16 +282,20 @@ Simulation_results/
 
 ```
 run_budyko_da_model.py              entry point (workflow steps 1-4)
+run_pipeline.sbatch                 batch job for the workflow
+run_batch.sh                        batch run helper
 config.yaml                         paths, scenario, DA settings
 src/model.py                        PHM (Eqs. 1a-1c); Base, Horton Index and prescribed ET
 src/enkf.py                         EnKF with water-balance constraint, NRR, tuning
-scripts/calibrate_hi_lambda.py      λ fit (Horton Index)
+scripts/horton_index.py             Horton Index (Eq. 13) and its solution
+scripts/calibrate_hi_lambda.py      seasonal λ fit (Horton Index)
 scripts/calibration.py              channel 1, basin-level
 scripts/calibration_global.py       channel 1, global
 scripts/run_simulation.py           scenarios, basin-level
 scripts/run_simulation_uncalib_global.py   scenarios, global test basins
 data/baseflow_extractor.py          monthly SAC-SMA streamflow and baseflow
 data/usgs_streamflow_extractor.py   monthly USGS streamflow
+Figures/                            figure scripts (Figure_2.py, Figure_3.py, ...)
 ```
 
 ---
