@@ -15,14 +15,26 @@ in streamflow come from the ET formulation alone.
 **Two-store PHM**
 
 $$
-S(t+\Delta t) = S(t) + P - ET - Per - Q_s, \qquad
-G(t+\Delta t) = G(t) + Per - Q_b, \qquad
+S(t+\Delta t) = S(t) + P - ET - Per - Q_s
+$$
+
+$$
+G(t+\Delta t) = G(t) + Per - Q_b
+$$
+
+$$
 Q = Q_s + Q_b
 $$
 
 $$
-Q_s = c_{qq}\max(S + P - S_{max},\,0), \qquad
-Per = k_{perc}\,(S - ET), \qquad
+Q_s = c_{qq}\max(S + P - S_{max},\,0)
+$$
+
+$$
+Per = k_{perc}\,(S - ET)
+$$
+
+$$
 Q_b = k_b\,(G + Per)
 $$
 
@@ -35,8 +47,14 @@ $$
 **Horton Index ET** (Abeshu & Li, 2021), solved each month by Brent's method
 
 $$
-ET_B = HI\,(ET_B + Q_b), \qquad
-HI = \frac{2\,EAI}{(1+EAI) + \sqrt{(1+EAI)^2 - 4\lambda(2-\lambda)\,EAI}}, \qquad
+ET_B = HI\,(ET_B + Q_b)
+$$
+
+$$
+HI = \frac{2\,EAI}{(1+EAI) + \sqrt{(1+EAI)^2 - 4\lambda(2-\lambda)\,EAI}}
+$$
+
+$$
 EAI = \frac{PET}{ET_B + Q_b}
 $$
 
@@ -45,13 +63,23 @@ with λ taken by season (DJF, MAM, JJA, SON).
 **Water-conserving EnKF**, for member $i$ and month $t$
 
 $$
-K = \frac{\operatorname{cov}(S,\,ET_{ke})}{\operatorname{var}(ET_{ke}) + R}, \qquad
-R = (\rho\,ET_B)^2, \qquad
+K = \frac{\operatorname{cov}(S,\,ET_{ke})}{\operatorname{var}(ET_{ke}) + R}
+$$
+
+$$
+R = (\rho\,ET_B)^2
+$$
+
+$$
 \delta^i = K\,(ET_B^i - ET_{ke}^i)
 $$
 
 $$
-S^{i+} = S^{i} + \delta^i, \qquad G^{*i} = G^i + Per^i - \delta^i
+S^{i+} = S^{i} + \delta^i
+$$
+
+$$
+G^{*i} = G^i + Per^i - \delta^i
 $$
 
 Water moves between S and G, so total storage is conserved. P and PET are perturbed by $\gamma$; the
