@@ -60,31 +60,71 @@ $$
 
 with λ taken by season (DJF, MAM, JJA, SON).
 
-**Water-conserving EnKF**, for member $i$ and month $t$
+**Data assimilation (EnKF)**
+
+ET is assimilated as a flux. The EnKF updates the soil water S of the Base PHM and moves the same water to or from G, so no water is created (Moradkhani et al., 2005).
+
+State vector, system and observation equations
 
 $$
-K = \frac{\mathrm{cov}(S, ET_{ke})}{\mathrm{var}(ET_{ke}) + R}
-$$
-
-$$
-R = (\rho ET_B)^2
-$$
-
-$$
-\delta^i = K (ET_B^i - ET_{ke}^i)
+X_t = [S_t, G_t]^T
 $$
 
 $$
-S^{i+} = S^{i} + \delta^i
+X_{t+1} = f(X_t, u_t, \theta) + \varepsilon_t
 $$
 
 $$
-G^{*i} = G^i + Per^i - \delta^i
+ET_{B,t+1} = h(X_{t+1}, \theta) + v_{t+1}
 $$
 
-Water moves between S and G, so total storage is conserved. P and PET are perturbed by $\gamma$; the
-settings are $\gamma$ = 0.15, $\rho$ = 0.25, $n$ = 40 (basin-level) and $\gamma$ = 0.20, $\rho$ = 0.25,
-$n$ = 20 (global-level).
+where $f$ is the PHM water balance, $u_t$ is the forcing (P, PET), $\theta$ = ($S_{max}$, $k_e$, $c_{qq}$, $k_{perc}$, $k_b$) is fixed, and $h$ maps the states to ET.
+
+Forecast for member $i$, with P and PET perturbed by a fraction $\gamma$ and $\varepsilon_t$ set to zero
+
+$$
+X_{t+1}^{i-} = f(X_t^{i+}, u_t^i, \theta) + \varepsilon_t^i
+$$
+
+$$
+u_t^i = u_t + \zeta_t^i
+$$
+
+$$
+ET_{ke,t+1}^i = h(X_{t+1}^{i-}, \theta)
+$$
+
+Perturbed observation and Kalman gain
+
+$$
+ET_{B,t+1}^i = ET_{B,t+1} + v_{t+1}^i
+$$
+
+$$
+K_{t+1} = \Sigma_{t+1}^{X,ET} \left[\Sigma_{t+1}^{ET} + R_{t+1}^{ET}\right]^{-1}
+$$
+
+$$
+R_{t+1}^{ET} = (\rho ET_{B,t+1})^2
+$$
+
+where $\Sigma^{X,ET}$ is the covariance between S and the predicted ET and $\Sigma^{ET}$ is the variance of the predicted ET.
+
+Update with water conservation
+
+$$
+\delta^i = K_{t+1} (ET_{B,t+1}^i - ET_{ke,t+1}^i)
+$$
+
+$$
+S_{t+1}^{i+} = S_{t+1}^{i-} + \delta^i
+$$
+
+$$
+G_{t+1}^{*,i} = G_{t+1}^i + Per_{t+1}^i - \delta^i
+$$
+
+$\delta^i$ is limited so that S and $G^*$ stay non-negative. The open loop is the same ensemble without updates. Settings: $\gamma$ = 0.15, $\rho$ = 0.25, $n$ = 40 (basin-level) and $\gamma$ = 0.20, $\rho$ = 0.25, $n$ = 20 (global-level).
 
 **Parameters**
 
